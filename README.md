@@ -112,7 +112,7 @@ ClashM 是一个原生 Windows 桌面应用，用 [mihomo](https://github.com/Me
 
 订阅里的规则常常不完全合自己的口味，但直接改订阅文件会在下次刷新时被覆盖。**覆写** 就是为此准备的：它单独存一份 YAML，在生成 `runtime.yaml` 时叠加到订阅配置之上。
 
-覆写语法与 Mihomo Party / Clash Verge Rev 一致，社区现成的覆写文件可以直接导入：
+覆写语法与 Clash Party / Clash Verge Rev 一致，社区现成的覆写文件可以直接导入：
 
 | 写法 | 含义 |
 |---|---|
