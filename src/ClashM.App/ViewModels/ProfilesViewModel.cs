@@ -16,6 +16,31 @@ public sealed partial class ProfileRowViewModel : ObservableObject
     public string UpdatedText { get; }
     public string? SubscriptionUserInfo { get; }
 
+    private DateTimeOffset? _lastRefreshTimeUtc;
+
+    public string LastRefreshText
+    {
+        get
+        {
+            if (_lastRefreshTimeUtc is null) return "";
+            
+            var span = DateTimeOffset.UtcNow - _lastRefreshTimeUtc.Value;
+            
+            if (span.TotalMinutes < 1) return "刚刚";
+            if (span.TotalMinutes < 60) return $"{(int)span.TotalMinutes} 分钟前";
+            if (span.TotalHours < 48) return $"{(int)span.TotalHours} 小时前";
+            if (span.TotalDays < 32) return $"{(int)span.TotalDays} 天前";
+            if (span.TotalDays < 366) return $"{(int)(span.TotalDays / 30)} 个月前";
+            return $"{(int)(span.TotalDays / 365)} 年前";
+        }
+    }
+
+    public void MarkRefreshed()
+    {
+        _lastRefreshTimeUtc = DateTimeOffset.UtcNow;
+        OnPropertyChanged(nameof(LastRefreshText));
+    }
+    
     [ObservableProperty]
     public partial bool IsActive { get; set; }
 
@@ -83,6 +108,12 @@ public sealed partial class ProfileRowViewModel : ObservableObject
         ExpireText = info is null
             ? ""
             : SubscriptionUsage.FormatExpire(info.Expire);
+
+        // 从数据库时间反推上次刷新时间
+        if (DateTimeOffset.TryParse(item.UpdatedAt, out var parsed))
+        {
+            _lastRefreshTimeUtc = parsed;
+        }
     }
 }
 
@@ -307,6 +338,10 @@ public sealed partial class ProfilesViewModel : ObservableObject
             var ok = await _host.Profiles.RefreshAsync(row.Id);
             if (ok)
             {
+                // 更新显示的上次刷新时间
+                var now = DateTimeOffset.Now.LocalDateTime.ToString("yyyy-MM-dd HH:mm");
+                row.MarkRefreshed();
+                
                 if (row.IsActive)
                 {
                     // 刷新后必须确认配置真正进了内核：热重载被拒时内核会保留旧配置，
@@ -364,7 +399,11 @@ public sealed partial class ProfilesViewModel : ObservableObject
         {
             foreach (var item in Items.Where(i => i.Source is not null && i.KindText == "订阅链接").ToList())
             {
-                if (await _host.Profiles.RefreshAsync(item.Id)) count++;
+                if (await _host.Profiles.RefreshAsync(item.Id))
+                {
+                    item.MarkRefreshed();
+                    count++;
+                }
             }
             await _host.ApplyActiveProfileAsync();
             StatusText = $"已刷新 {count} 个订阅";

@@ -111,6 +111,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
 
                                     <TextBlock Grid.Column="0"
@@ -118,8 +119,15 @@
                                                Style="{StaticResource BodyStrongTextBlockStyle}"
                                                TextTrimming="CharacterEllipsis"
                                                Text="{x:Bind Name}" />
+                                    
+                                    <TextBlock Grid.Column="1"
+                                               VerticalAlignment="Center"
+                                               Style="{StaticResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               Text="{x:Bind LastRefreshText, Mode=OneWay}" />
 
-                                    <Grid Grid.Column="1" Width="26" Height="26" VerticalAlignment="Center">
+                                    <Grid Grid.Column="2" Width="26" Height="26" VerticalAlignment="Center">
                                         <ProgressRing Width="18" Height="18"
                                                       HorizontalAlignment="Center" VerticalAlignment="Center"
                                                       IsActive="{x:Bind IsRefreshing, Mode=OneWay}"
@@ -137,7 +145,7 @@
                                         </Button>
                                     </Grid>
 
-                                    <Button Grid.Column="2" Width="26" Height="26" Padding="0"
+                                    <Button Grid.Column="3" Width="26" Height="26" Padding="0"
                                             CornerRadius="4"
                                             HorizontalContentAlignment="Center"
                                             VerticalContentAlignment="Center"

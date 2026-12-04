@@ -232,7 +232,7 @@
                     <controls:SettingsExpander.Items>
                     <controls:SettingsCard Description="请求订阅时使用的 User-Agent，留空用默认" Header="User-Agent">
                         <TextBox Width="360" Tag="SubscriptionUserAgent"
-                                 PlaceholderText="clash-verge/v1.0.0"
+                                 PlaceholderText="clash.meta"
                                  Text="{x:Bind ViewModel.SubscriptionUserAgent, Mode=TwoWay}"
                                  LostFocus="TextField_LostFocus" KeyDown="TextField_KeyDown" />
                     </controls:SettingsCard>
@@ -314,6 +314,7 @@
                             <ComboBoxItem Content="mixed" />
                             <ComboBoxItem Content="gvisor" />
                             <ComboBoxItem Content="system" />
+                            <ComboBoxItem Content="mips" />
                         </ComboBox>
                     </controls:SettingsCard>
 

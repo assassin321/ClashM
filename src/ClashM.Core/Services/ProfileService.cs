@@ -145,7 +145,7 @@ public sealed class ProfileService : IProfileService
         return client;
     }
 
-    private const string DefaultUserAgent = "clash-verge/v1.0.0 ClashM/0.1.0";
+    private const string DefaultUserAgent = "clash.meta";
     private const int DefaultTimeoutSeconds = 60;
 
     /// <summary>读取订阅请求的 User-Agent 与超时，均可在设置里覆盖。</summary>
