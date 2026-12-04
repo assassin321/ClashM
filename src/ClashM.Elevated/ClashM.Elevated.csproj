@@ -21,5 +21,10 @@
   <ItemGroup>
     <ProjectReference Include="..\ClashM.Core\ClashM.Core.csproj" />
   </ItemGroup>
+  
+  <ItemGroup>
+    <None Update="install.bat" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="uninstall.bat" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 
 </Project>
