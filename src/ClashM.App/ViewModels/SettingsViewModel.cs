@@ -97,11 +97,11 @@ public sealed partial class SettingsViewModel : ObservableObject
     public partial string ElevatedHostStatus { get; set; } = "未运行";
 
     [ObservableProperty]
-    public partial bool AutoCheckAppUpdate { get; set; } = true;
+    public partial bool AutoCheckAppUpdate { get; set; } = false;
 
     /// <summary>启动后立即检查一次（关掉则只在后台按间隔检查）。</summary>
     [ObservableProperty]
-    public partial bool UpdateCheckOnStartup { get; set; } = true;
+    public partial bool UpdateCheckOnStartup { get; set; } = false;
 
     /// <summary>发现新版本后直接下载安装并重启，不再询问。</summary>
     [ObservableProperty]
@@ -192,7 +192,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     public partial int AutoQuitWithoutCoreDelay { get; set; } = 30;
 
     [ObservableProperty]
-    public partial bool AutoUpdateProfileOnStart { get; set; } = true;
+    public partial bool AutoUpdateProfileOnStart { get; set; } = false;
 
     [ObservableProperty]
     public partial string DelayTestUrl { get; set; } = DelayTestSettings.DefaultUrl;
@@ -395,10 +395,10 @@ public sealed partial class SettingsViewModel : ObservableObject
             MiniAutoHideSeconds = MiniAutoHideOptions.Contains(miniAutoHide) ? miniAutoHide : 0;
             AutoQuitWithoutCore = await _host.Settings.GetBoolAsync("ui.autoQuitWithoutCore");
             AutoQuitWithoutCoreDelay = await _host.Settings.GetIntAsync("ui.autoQuitWithoutCoreDelay", 30);
-            AutoUpdateProfileOnStart = await _host.Settings.GetBoolAsync("profile.autoUpdate", true);
+            AutoUpdateProfileOnStart = await _host.Settings.GetBoolAsync("profile.autoUpdate", false);
 
-            AutoCheckAppUpdate = await _host.Settings.GetBoolAsync("ui.autoCheckAppUpdate", true);
-            UpdateCheckOnStartup = await _host.Settings.GetBoolAsync("ui.updateCheckOnStartup", true);
+            AutoCheckAppUpdate = await _host.Settings.GetBoolAsync("ui.autoCheckAppUpdate", false);
+            UpdateCheckOnStartup = await _host.Settings.GetBoolAsync("ui.updateCheckOnStartup", false);
             UpdateAutoInstall = await _host.Settings.GetBoolAsync("ui.updateAutoInstall");
             UpdateSuppressNotifications = await _host.Settings.GetBoolAsync("ui.updateSuppressNotifications");
 

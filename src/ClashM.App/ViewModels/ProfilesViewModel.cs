@@ -2,7 +2,6 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Dispatching;
-using Microsoft.UI.Xaml;
 using ClashM.Core.Services;
 
 namespace ClashM.App.ViewModels;
@@ -265,17 +264,8 @@ public sealed partial class ProfilesViewModel : ObservableObject
         try
         {
             var picker = new Windows.Storage.Pickers.FileOpenPicker();
-            
-            // MainWindow 继承自 Window，可以直接转换
-            if (App.Main is not Window window)
-            {
-                StatusText = "导入失败：无法获取主窗口";
-                return;
-            }
-            
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(global::Momomi.App.App.Main);
             WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
-            
             picker.FileTypeFilter.Add(".yaml");
             picker.FileTypeFilter.Add(".yml");
             picker.FileTypeFilter.Add(".txt");
@@ -290,6 +280,12 @@ public sealed partial class ProfilesViewModel : ObservableObject
             // 导入即应用：生成 runtime 配置并热重载内核。
             await _host.ApplyActiveProfileAsync();
             await LoadAsync();
+        }
+        catch (Exception ex) when ((uint)ex.HResult == 0x80004005)
+        {
+            StatusText = IsElevated
+                ? "文件选择器在管理员权限下不可用，请以普通权限启动后重试"
+                : $"导入失败：{ex.Message}";
         }
         catch (Exception ex)
         {

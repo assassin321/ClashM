@@ -173,7 +173,7 @@ public sealed class UpdateCoordinator : IDisposable
     /// <summary>清掉「跳过此版本」的记录（设置页「恢复提示」用）。</summary>
     public Task ClearSkipAsync() => _service.SetSkippedVersionAsync(null);
 
-    private Task<bool> AutoCheckEnabledAsync() => _settings.GetBoolAsync("ui.autoCheckAppUpdate", true);
+    private Task<bool> AutoCheckEnabledAsync() => _settings.GetBoolAsync("ui.autoCheckAppUpdate", false);
 
     /// <summary>
     /// 把回调切到 UI 线程。
