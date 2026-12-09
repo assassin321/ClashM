@@ -182,7 +182,11 @@ public sealed partial class OverridesViewModel : ObservableObject
         }
         catch (Exception ex) when ((uint)ex.HResult == 0x80004005)
         {
-            StatusText = IsElevated
+            var isElevated = new System.Security.Principal.WindowsPrincipal(
+                System.Security.Principal.WindowsIdentity.GetCurrent())
+                .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            
+            StatusText = isElevated
                 ? "文件选择器在管理员权限下不可用，请以普通权限启动后重试"
                 : $"导入失败：{ex.Message}";
         }
