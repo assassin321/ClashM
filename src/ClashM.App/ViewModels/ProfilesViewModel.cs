@@ -264,7 +264,7 @@ public sealed partial class ProfilesViewModel : ObservableObject
         try
         {
             var picker = new Windows.Storage.Pickers.FileOpenPicker();
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(global::Momomi.App.App.Main);
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(global::ClashM.App.App.Main);
             WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
             picker.FileTypeFilter.Add(".yaml");
             picker.FileTypeFilter.Add(".yml");

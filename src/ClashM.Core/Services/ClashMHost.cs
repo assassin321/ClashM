@@ -70,7 +70,7 @@ public sealed class ClashMHost : IDisposable
         Core.TrafficUpdated += (_, snap) => _recorder.Record(snap);
         Core.ConnectionsUpdated += (_, snap) => _recorder.RecordConnections(snap);
 
-        _profileRefreshTimer = new Timer(CheckAndRefreshDueProfiles, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        _profileRefreshTimer = new Timer(CheckAndRefreshDueProfiles, null, TimeSpan.FromHours(1), TimeSpan.FromHours(1));
     }
 
     public async Task InitializeAsync(CancellationToken ct = default)
