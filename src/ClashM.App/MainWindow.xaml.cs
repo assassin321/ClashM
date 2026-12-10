@@ -20,6 +20,8 @@ public sealed partial class MainWindow : Window
     private MiniWindow? _miniWindow;
     private bool _forceExit;
     private bool _modeBarLoading;
+    private bool _shellBuilt;
+    private bool _shellReleased;
     private double _paneWidth = 176;
     private double _dragStartWidth;
     private Microsoft.UI.Xaml.DispatcherTimer? _sizeSaveTimer;
@@ -35,17 +37,13 @@ public sealed partial class MainWindow : Window
     {
         ModeSelector = new ModeSelectorViewModel(AppHost.Host, DispatcherQueue);
         Hotkeys = new Services.HotkeyManager(AppHost.Host, this);
-
-        InitializeComponent();
+        
         Title = "ClashM";
-        AppVersionText.Text = $"v{ClashM.Core.Services.AppUpdateService.GetCurrentVersion()}";
-
-        ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
-        // 标题栏内容行保持 48px，但系统按钮（最小化/最大化/关闭）用标准高度（约 32px）顶部对齐，
-        // 形成"半高"观感；Tall 会让按钮占满整行高度。
-        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
+        BuildShell();        
+        AppVersionText.Text = $"v{ClashM.Core.Services.AppUpdateService.GetCurrentVersion()}";
+        
+        
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
             presenter.PreferredMinimumWidth = 1280;
@@ -54,7 +52,6 @@ public sealed partial class MainWindow : Window
 
         // 默认窗口尺寸（用户调整后持久化，重启恢复；无记录时用较小的默认值）。
         RestoreWindowSize();
-        HookUpdatePill();
         _sizeSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         _sizeSaveTimer.Tick += async (_, _) =>
         {
@@ -70,21 +67,17 @@ public sealed partial class MainWindow : Window
             _sizeSaveTimer?.Stop();
             _sizeSaveTimer?.Start();
         };
-
-        ApplyBackdrop();
+        
         // 不在构造时加载首页：仅用迷你面板 / 静默启动到托盘时不创建页面，
         // 首次真正显示主窗口（Activate/ShowAndActivate）时才加载，降低常驻内存。
-
-        _ = InitializePaneWidthAsync();
-        _ = InitializeNavigationStyleAsync();
-        _ = InitializeBackdropStyleAsync();
 
         ModeSelector.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(ModeSelectorViewModel.SelectedIndex))
                 SyncModeBar();
         };
-        _ = InitializeModeBarAsync();
+        
+        ViewModels.AppSignals.AppUpdateAvailableChanged += OnAppUpdateAvailableChanged;
 
         Activated += (_, _) =>
         {
@@ -110,7 +103,6 @@ public sealed partial class MainWindow : Window
         }
 
         CreateTray();
-        HookThemeChange();
 
         AppWindow.Closing += OnAppWindowClosing;
         AppWindow.Changed += OnAppWindowChanged;
@@ -124,6 +116,40 @@ public sealed partial class MainWindow : Window
 
         _ = Hotkeys.LoadAsync();
         _ = WarmupMiniWindowAsync();
+    }
+    
+    private void BuildShell()
+    {
+        InitializeComponent();
+        _shellBuilt = true;
+
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(AppTitleBar);
+        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
+
+        ApplyBackdrop();
+        _ = InitializePaneWidthAsync();
+        _ = InitializeNavigationStyleAsync();
+        _ = InitializeBackdropStyleAsync();
+        _ = InitializeModeBarAsync();
+        HookThemeChange();
+        HookUpdatePill();
+
+        // 若 MenuItemsSource 是代码赋值，补回这里
+        // NavView.MenuItemsSource = ViewModels.NavItems;
+    }
+
+    public void ShowAndActivate()
+    {
+        if (_shellReleased)
+        {
+            _shellReleased = false;
+            BuildShell();
+            _ = ModeSelector.RefreshSwitchesAsync();
+        }
+
+        EnsureInitialPageLoaded();
+        WorkingSetTrimmer.BeginActivity(ActivitySources.MainWindow);
     }
 
     // ---- 顶栏「可更新」胶囊 ----
@@ -154,8 +180,6 @@ public sealed partial class MainWindow : Window
 
     private void HookUpdatePill()
     {
-        ViewModels.AppSignals.AppUpdateAvailableChanged += OnAppUpdateAvailableChanged;
-
         // 首次打开窗口时补一次当前状态（检查可能早于本窗口创建完成）。
         ApplyUpdateNotice(ViewModels.AppSignals.AppUpdateAvailable);
     }
@@ -1007,6 +1031,14 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            if (_shellReleased)
+            {
+                _shellReleased = false;
+                BuildShell();
+                EnsureInitialPageLoaded();
+                _ = ModeSelector.RefreshSwitchesAsync();
+            }
+
             WorkingSetTrimmer.BeginActivity(ActivitySources.MainWindow);
             EnsureInitialPageLoaded();
             ViewModels.AppSignals.RaiseMainWindowVisibility(true);
@@ -1059,17 +1091,9 @@ public sealed partial class MainWindow : Window
         AppWindow.Hide();
         ViewModels.AppSignals.RaiseMainWindowVisibility(false);
 
-        // 释放主界面页面的可视化树,再把能交还的内存交还系统。
         WorkingSetTrimmer.EndActivity(ActivitySources.MainWindow);
-        ReleasePageContent();
+        ReleaseShell();
 
-        // 主窗口隐藏时仍释放页面树并压缩托管堆:那批页面对象确实用不上了。
-        //
-        // 但不再强制 EmptyWorkingSet:托盘入口(迷你面板)与主窗口共用同一批
-        // 原生页(交换链、着色器缓存、字形纹理),清工作集会把迷你面板的热页
-        // 一起剥走,下次点托盘唤起就得重新缺页。WorkingSetTrimmer 在托盘入口
-        // 存活期间会跳过回收,这里走一次 CompactAndTrim 只做 GC 压缩,
-        // 清出的托管页照样交还系统。
         _ = DispatcherQueue.TryEnqueue(async () =>
         {
             await Task.Delay(1200).ConfigureAwait(true);
@@ -1231,13 +1255,17 @@ public sealed partial class MainWindow : Window
 
     public void ShowAndActivate()
     {
-        EnsureInitialPageLoaded();
+        if (_shellReleased)
+        {
+            _shellReleased = false;
+            BuildShell();
+            EnsureInitialPageLoaded();
+            _ = ModeSelector.RefreshSwitchesAsync();
+        }
 
-        // 窗口要开始渲染了，登记活动来源，
-        // 否则空闲看门狗可能在用户刚点开的瞬间清工作集，造成首帧卡顿。
+        EnsureInitialPageLoaded();
         WorkingSetTrimmer.BeginActivity(ActivitySources.MainWindow);
 
-        // 从系统最小化恢复时要显式 Restore,否则 Show() 可能仍停在最小化态。
         if (AppWindow.Presenter is OverlappedPresenter presenter
             && presenter.State == OverlappedPresenterState.Minimized)
         {

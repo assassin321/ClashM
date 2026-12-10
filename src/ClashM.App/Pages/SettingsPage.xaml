@@ -311,6 +311,7 @@
                     <controls:SettingsExpander.Items>
                     <controls:SettingsCard Description="网络栈实现，切换后重启内核生效" Header="Stack">
                         <ComboBox x:Name="TunStackBox" Width="160" SelectionChanged="TunStack_SelectionChanged">
+                            <ComboBoxItem Content="mips" />
                             <ComboBoxItem Content="mixed" />
                             <ComboBoxItem Content="gvisor" />
                             <ComboBoxItem Content="system" />

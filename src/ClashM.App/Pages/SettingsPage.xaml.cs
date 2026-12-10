@@ -107,8 +107,9 @@ public sealed partial class SettingsPage : Page, IPageLifecycle
             };
             TunStackBox.SelectedIndex = ViewModel.TunStack switch
             {
-                "gvisor" => 1,
-                "system" => 2,
+                "mixed" => 1,
+                "gvisor" => 2,
+                "system" => 3,
                 _ => 0,
             };
             var proxyIndex = ViewModel.GithubProxyIndex;
@@ -168,9 +169,10 @@ public sealed partial class SettingsPage : Page, IPageLifecycle
         if (_syncing) return;
         ViewModel.TunStack = TunStackBox.SelectedIndex switch
         {
-            1 => "gvisor",
-            2 => "system",
-            _ => "mixed",
+            1 => "mixed",
+            2 => "gvisor",
+            3 => "system",
+            _ => "mips",
         };
     }
 
