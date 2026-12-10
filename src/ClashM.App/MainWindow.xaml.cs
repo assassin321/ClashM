@@ -134,23 +134,7 @@ public sealed partial class MainWindow : Window
         _ = InitializeModeBarAsync();
         HookThemeChange();
         HookUpdatePill();
-
-        // 若 MenuItemsSource 是代码赋值，补回这里
-        // NavView.MenuItemsSource = ViewModels.NavItems;
-    }
-
-    public void ShowAndActivate()
-    {
-        if (_shellReleased)
-        {
-            _shellReleased = false;
-            BuildShell();
-            _ = ModeSelector.RefreshSwitchesAsync();
-        }
-
-        EnsureInitialPageLoaded();
-        WorkingSetTrimmer.BeginActivity(ActivitySources.MainWindow);
-    }
+    }    
 
     // ---- 顶栏「可更新」胶囊 ----
 
