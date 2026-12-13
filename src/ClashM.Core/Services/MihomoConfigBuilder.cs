@@ -14,7 +14,7 @@ public sealed record RuntimeYamlOptions(
     bool AllowLan,
     bool Ipv6,
     bool TunEnabled,
-    string TunStack = "mixed",
+    string TunStack = "mips",
     bool TunAutoRoute = true,
     bool TunAutoRedirect = false,
     bool TunAutoDetectInterface = true,
@@ -105,7 +105,7 @@ public static class MihomoConfigBuilder
             var tun = new YamlMappingNode
             {
                 { "enable", new YamlScalarNode("true") },
-                { "stack", new YamlScalarNode(string.IsNullOrWhiteSpace(options.TunStack) ? "mixed" : options.TunStack) },
+                { "stack", new YamlScalarNode(string.IsNullOrWhiteSpace(options.TunStack) ? "mips" : options.TunStack) },
                 { "auto-route", new YamlScalarNode(options.TunAutoRoute ? "true" : "false") },
                 { "auto-redirect", new YamlScalarNode(options.TunAutoRedirect ? "true" : "false") },
                 { "auto-detect-interface", new YamlScalarNode(options.TunAutoDetectInterface ? "true" : "false") },

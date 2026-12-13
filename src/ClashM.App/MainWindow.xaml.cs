@@ -178,7 +178,27 @@ public sealed partial class MainWindow : Window
             $"v{info.LatestVersion} 已发布，点击顶栏胶囊即可更新。");
     }
 
-    /// <summary>自动安装开始前的提示。用户可以借此知道程序为什么突然重启。</summary>
+    private static readonly SolidColorBrush ReadyPillBrush =
+        new(Windows.UI.Color.FromArgb(0xFF, 0x10, 0x7C, 0x10));
+
+    private static readonly SolidColorBrush ReadyPillForeground =
+        new(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+
+    private void SetPillAccentTheme()
+    {
+        UpdatePillSurface.ClearValue(Panel.BackgroundProperty);
+        UpdatePillDot.ClearValue(Microsoft.UI.Xaml.Shapes.Shape.FillProperty);
+        UpdatePillText.ClearValue(TextBlock.ForegroundProperty);
+    }
+
+    private void SetPillReadyTheme()
+    {
+        UpdatePillSurface.Background = ReadyPillBrush;
+        UpdatePillDot.Fill = ReadyPillForeground;
+        UpdatePillText.Foreground = ReadyPillForeground;
+    }
+
+    /// <summary>后台静默下载开始：胶囊切换为进度态，不弹打断式通知。</summary>
     public void NotifyAutoUpdateStarting(AppUpdateInfo info)
     {
         if (string.IsNullOrEmpty(info.LatestVersion)) return;
@@ -186,16 +206,27 @@ public sealed partial class MainWindow : Window
         _updateInFlight = true;
         try
         {
-            UpdatePillText.Text = $"正在更新到 v{info.LatestVersion}";
+            SetPillAccentTheme();
+            UpdatePillText.Text = "下载 0%";
             UpdatePill.Visibility = Visibility.Visible;
         }
         catch
         {
         }
+    }
 
+    /// <summary>后台静默下载完成并校验通过，提示用户随时重启完成更新。</summary>
+    public void NotifyUpdateReadyToInstall(AppUpdateInfo info, bool notify)
+    {
+        _updateInFlight = false;
+        if (string.IsNullOrEmpty(info.LatestVersion)) return;
+
+        ApplyUpdateNotice(ViewModels.AppSignals.AppUpdateAvailable);
+
+        if (!notify) return;
         NotifyTray(
-            "ClashM 正在更新",
-            $"正在安装 v{info.LatestVersion}，完成后会自动重启。");
+            "ClashM 更新已就绪",
+            $"v{info.LatestVersion} 已下载完成，点击顶栏胶囊或迷你面板即可重启更新。");
     }
 
     /// <summary>
@@ -259,8 +290,25 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            // 下载进行中不要覆盖进度文案（此时广播可能因为复查再次触发）。
-            if (!_updateInFlight) UpdatePillText.Text = $"v{notice.Version} 可更新";
+            if (notice.IsReadyToInstall)
+            {
+                SetPillReadyTheme();
+                UpdatePillText.Text = $"v{notice.Version} 重启更新";
+                ToolTipService.SetToolTip(UpdatePill, "新版本已下载就绪，点击重启完成更新");
+            }
+            else if (notice.DownloadProgress is { } p)
+            {
+                SetPillAccentTheme();
+                UpdatePillText.Text = $"下载 {p * 100:0}%";
+                ToolTipService.SetToolTip(UpdatePill, $"正在后台下载 v{notice.Version}");
+            }
+            else if (!_updateInFlight)
+            {
+                SetPillAccentTheme();
+                UpdatePillText.Text = $"v{notice.Version} 可更新";
+                ToolTipService.SetToolTip(UpdatePill, "发现新版本，点击查看更新说明或立即更新");
+            }
+
             UpdatePill.Visibility = Visibility.Visible;
         }
         catch (Exception ex)
@@ -274,21 +322,29 @@ public sealed partial class MainWindow : Window
 
     private async void UpdatePill_Click(object sender, RoutedEventArgs e)
     {
+        await ShowUpdateDialogAsync();
+    }
+
+    public async Task ShowUpdateDialogAsync()
+    {
         var notice = ViewModels.AppSignals.AppUpdateAvailable;
         if (notice is null) return;
+        if (_updateInFlight && !notice.IsReadyToInstall) return;
 
         try
         {
-            // 有更新说明就展示更新说明（截断，避免超长 release notes 撑爆对话框）。
+            var ready = notice.IsReadyToInstall;
             var notes = SummarizeNotes(notice.Notes);
-            var content = $"当前版本 v{ClashM.Core.Services.AppUpdateService.GetCurrentVersion()}，"
-                          + $"最新版本 v{notice.Version}。\n\n"
+            var content = $"当前版本 v{ClashM.Core.Services.AppUpdateService.GetCurrentVersion()} → "
+                          + $"最新版本 v{notice.Version}\n\n"
                           + (notes is null ? "" : notes + "\n\n")
-                          + "更新会下载安装包并重启 ClashM，期间代理会短暂中断。是否现在更新？";
+                          + (ready
+                              ? "安装包已在后台下载并校验完成，点击「立即重启更新」即可完成升级，期间代理会短暂中断。"
+                              : "更新会下载安装包并重启 ClashM，期间代理会短暂中断。是否现在更新？");
 
             var dialog = new ContentDialog
             {
-                Title = "发现新版本",
+                Title = ready ? "更新已就绪" : "发现新版本",
                 Content = new ScrollViewer
                 {
                     MaxHeight = 360,
@@ -298,8 +354,8 @@ public sealed partial class MainWindow : Window
                         TextWrapping = TextWrapping.Wrap,
                     },
                 },
-                PrimaryButtonText = "立即更新",
-                SecondaryButtonText = "跳过此版本",
+                PrimaryButtonText = ready ? "立即重启更新" : "立即更新",
+                SecondaryButtonText = ready ? null : "跳过此版本",
                 CloseButtonText = "稍后",
                 DefaultButton = ContentDialogButton.Primary,
                 XamlRoot = Content.XamlRoot,
@@ -307,16 +363,22 @@ public sealed partial class MainWindow : Window
 
             var result = await Pages.DialogGuard.ShowAsync(dialog);
 
-            if (result == ContentDialogResult.Secondary)
+            if (result == ContentDialogResult.Secondary && !ready)
             {
                 await (global::ClashM.App.App.Updates?.SkipVersionAsync(notice.Version)
                        ?? Task.CompletedTask);
-                // 收起胶囊：用户已明确表示不要再提示这个版本。
                 ViewModels.AppSignals.RaiseAppUpdateNotice(null);
                 return;
             }
 
             if (result != ContentDialogResult.Primary) return;
+
+            if (ready)
+            {
+                UpdatePillText.Text = "正在重启…";
+                ExitForUpdate();
+                return;
+            }
 
             await RunAppUpdateAsync();
         }
@@ -437,8 +499,8 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-            DispatcherQueue.TryEnqueue(() =>
+            await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
                 try
                 {
@@ -1070,9 +1132,9 @@ public sealed partial class MainWindow : Window
         // 一起剥走,下次点托盘唤起就得重新缺页。WorkingSetTrimmer 在托盘入口
         // 存活期间会跳过回收,这里走一次 CompactAndTrim 只做 GC 压缩,
         // 清出的托管页照样交还系统。
-        _ = DispatcherQueue.TryEnqueue(async () =>
+        _ = Task.Run(async () =>
         {
-            await Task.Delay(1200).ConfigureAwait(true);
+            await Task.Delay(1200).ConfigureAwait(false);
             WorkingSetTrimmer.CompactAndTrim("主窗口隐藏");
         });
     }
@@ -1118,9 +1180,6 @@ public sealed partial class MainWindow : Window
         }
 
         _miniWindow.ToggleVisible(monitor);
-        // 托盘菜单/ToolTip 的状态刷新要读设置、写 XAML，排在动画首帧之后再执行，
-        // 否则这段同步工作会把滑入动画的第一帧推后，观感就是"点了要等一下才动"。
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UpdateTrayState);
     }
 
     public void ShowMiniPanel()
@@ -1135,13 +1194,11 @@ public sealed partial class MainWindow : Window
             {
                 if (_miniWindow is null) return;
                 _miniWindow.Show(monitor);
-                UpdateTrayState();
             });
             return;
         }
 
         _miniWindow.Show(monitor);
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UpdateTrayState);
     }
 
     /// <summary>
@@ -1175,11 +1232,9 @@ public sealed partial class MainWindow : Window
         }
         // 首个迷你窗口预热完成后再后台创建下一个：MiniWindow 的构造会解析整份 XAML，
         // 如果在界面线程上同步回绕创建，用户点一次托盘图标就会卡一下。
-        mini.Dismissed += (_, _) =>
+        mini.VisibilitySettled += (_, _) =>
         {
-            _miniWindow = null;
-            UpdateTrayState();
-            DispatcherQueue.TryEnqueue(WarmupNextMiniWindow);
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UpdateTrayState);
         };
 
         // 只创建还不够：第一次展开仍要建交换链、编译着色器、光栅化字形，

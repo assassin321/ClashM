@@ -265,7 +265,7 @@ public sealed class ClashMHost : IDisposable
             AllowLan: await Settings.GetBoolAsync("core.allowLan").ConfigureAwait(false),
             Ipv6: await Settings.GetBoolAsync("core.ipv6", true).ConfigureAwait(false),
             TunEnabled: await Settings.GetBoolAsync("core.tun").ConfigureAwait(false),
-            TunStack: await Settings.GetAsync("core.tunStack").ConfigureAwait(false) ?? "mixed",
+            TunStack: await Settings.GetAsync("core.tunStack").ConfigureAwait(false) ?? "mips",
             TunAutoRoute: await Settings.GetBoolAsync("core.tunAutoRoute", true).ConfigureAwait(false),
             TunAutoRedirect: await Settings.GetBoolAsync("core.tunAutoRedirect").ConfigureAwait(false),
             TunAutoDetectInterface: await Settings.GetBoolAsync("core.tunAutoDetectInterface", true).ConfigureAwait(false),
