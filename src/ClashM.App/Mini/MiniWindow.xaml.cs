@@ -45,15 +45,6 @@ public sealed partial class MiniWindow : Window
 
     private Windows.Graphics.RectInt32 _targetRect;
 
-    // 首帧就绪门控：Show() 之后等 XAML/DWM 真正提交完首帧再开滑，
-    // 吸收冷启动或长时间静止后缺页/交换链唤醒的延迟，防止动画前段被吃掉变成跳变。
-    private int _showGeneration;
-    private EventHandler<object>? _pendingFirstFrame;
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _firstFrameFallback;
-
-    /// <summary>展开或收起动画完全落位后触发，供宿主延后刷新托盘菜单状态。</summary>
-    public event EventHandler? VisibilitySettled;
-
     // ---- 鼠标离开后自动收起 ----
     //
     // 只在「鼠标已经移出面板」时计时：鼠标停在面板上时不收起，否则用户正在选节点
@@ -97,7 +88,6 @@ public sealed partial class MiniWindow : Window
         _appWindow.Closing += OnClosing;
 
         Panel.OpenFullRequested += (_, _) => OpenFullPanel();
-        Panel.UpdateRequested += (_, _) => OnUpdateRequested();
         Panel.CollapseRequested += (_, _) => Hide();
         Panel.DragGestureStarted += (_, _) => OnDragStarted();
         Panel.DragGestureMoved += (_, _) => OnDragMoved();
@@ -116,11 +106,8 @@ public sealed partial class MiniWindow : Window
         Panel.PointerEntered += (_, _) => OnPointerEntered();
         Panel.PointerExited += (_, _) => OnPointerExited();
 
-        _preloadTask = InitializeAsync();
+        _ = InitializeAsync();
     }
-
-    /// <summary>构造时启动的预加载任务；预热要等它完成后再离屏渲染。</summary>
-    private Task? _preloadTask;
 
     private void OnPointerEntered()
     {
@@ -202,19 +189,9 @@ public sealed partial class MiniWindow : Window
 
     private async Task InitializeAsync()
     {
-        try
-        {
-            ApplyBackdropStyle(await ReadBackdropStyleAsync());
-            SetAutoHideSeconds(await ReadAutoHideSecondsAsync());
-            // 预热期就把模式/开关/订阅/代理组拉齐并完成一次布局：首次滑入时面板已是
-            // 完整内容，而不是滑完再"长"出来，也不会有构建列表的排版压在动画上。
-            await Panel.RefreshOnShowAsync();
-            Panel.UpdateLayout();
-        }
-        catch (Exception ex)
-        {
-            global::ClashM.App.App.WriteLog($"迷你面板预加载失败：{ex}");
-        }
+        ApplyBackdropStyle(await ReadBackdropStyleAsync());
+        SetAutoHideSeconds(await ReadAutoHideSecondsAsync());
+        await Panel.InitializeAsync();
     }
 
     /// <summary>读取「鼠标离开后自动收起」的秒数，0 表示关闭。</summary>
@@ -368,7 +345,6 @@ public sealed partial class MiniWindow : Window
     public void ForceClose()
     {
         _forceClose = true;
-        CancelPendingFirstFrame();
         _statsTimer.Stop();
         // 定时器不停的话，窗口销毁后它仍会触发，调用 Hide() 操作已关闭的窗口。
         _autoHideTimer?.Stop();
@@ -378,7 +354,6 @@ public sealed partial class MiniWindow : Window
         // 标记就会永远留着，导致工作集回收彻底失效。
         WorkingSetTrimmer.EndActivity(ActivitySources.MiniWindow);
 
-        Panel.DetachSignals();
         Panel.ViewModel.Dispose();
         _slider.Dispose();
         // 解挂子类化，避免窗口销毁后仍留着指向托管委托的原生入口。
@@ -387,23 +362,6 @@ public sealed partial class MiniWindow : Window
     }
 
     public bool IsVisible => _wantVisible;
-
-    /// <summary>
-    /// 预热：等预加载完成后再离屏渲染一帧。
-    ///
-    /// 必须排在预加载之后：预加载把代理组填进列表，预热那一帧才会连节点名一起
-    /// 光栅化进字形缓存。反过来先预热则渲染的是一棵空树，首次滑入时节点名仍要现排。
-    /// </summary>
-    public async Task WarmUpAfterPreloadAsync()
-    {
-        if (_preloadTask is not null)
-        {
-            try { await _preloadTask.ConfigureAwait(true); } catch { }
-        }
-
-        if (_windowShown || _forceClose) return;
-        try { WarmUp(); } catch { }
-    }
 
     /// <summary>
     /// 预热：在屏幕外把面板渲染一帧，让 D3D 管线、字形缓存、
@@ -433,7 +391,7 @@ public sealed partial class MiniWindow : Window
             var foreground = WindowChrome.GetForegroundWindow();
 
             _appWindow.MoveAndResize(offscreen);
-            _appWindow.Show(false);
+            _appWindow.Show();
 
             if (foreground != IntPtr.Zero && WindowChrome.GetForegroundWindow() == _hwnd)
                 WindowChrome.SetForegroundWindow(foreground);
@@ -583,73 +541,14 @@ public sealed partial class MiniWindow : Window
         // 必须最后插到任务栏下方：任务栏遮住窗口，滑动时才有"从任务栏后钻出"的观感。
         WindowChrome.PlaceBelowTaskbar(_hwnd);
 
-        // 等 XAML/DWM 完成首帧提交再启动滑动计时：冷启动或长时间静止后
-        // Show() 可能触发缺页、D3D 交换链唤醒、亚克力首帧采样（50-200ms），
-        // 立刻起表会让这段耗时直接吃掉 EaseOut 前段，表现为一卡一卡或瞬移。
-        StartSlideAfterFirstFrame();
+        _slider.Animate(_targetRect, 255, 255, AnimationSettings.Scale(ShowDurationMs), SlideEasing.EaseOut, OnShownSettled);
 
         _statsTimer.Start();
-    }
-
-    private void StartSlideAfterFirstFrame()
-    {
-        CancelPendingFirstFrame();
-        var gen = ++_showGeneration;
-
-        void BeginSlide()
-        {
-            if (gen != _showGeneration || _forceClose || !_wantVisible || !_windowShown) return;
-            CancelPendingFirstFrame();
-            WindowChrome.PlaceBelowTaskbar(_hwnd);
-            _slider.Animate(_targetRect, 255, 255, AnimationSettings.Scale(ShowDurationMs), SlideEasing.EaseOut, OnShownSettled);
-        }
-
-        _pendingFirstFrame = (_, _) => BeginSlide();
-        CompositionTarget.Rendering += _pendingFirstFrame;
-
-        // 兜底定时器：极端情况（窗口被遮挡/锁屏）Rendering 未按时触发时仍保证滑出。
-        _firstFrameFallback ??= CreateFirstFrameFallback();
-        _firstFrameFallback.Stop();
-        _firstFrameFallback.Interval = TimeSpan.FromMilliseconds(120);
-        _firstFrameFallback.Start();
-    }
-
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer CreateFirstFrameFallback()
-    {
-        var timer = DispatcherQueue.CreateTimer();
-        timer.IsRepeating = false;
-        timer.Tick += (_, _) =>
-        {
-            timer.Stop();
-            if (_pendingFirstFrame is null) return;
-            if (_forceClose || !_wantVisible || !_windowShown)
-            {
-                CancelPendingFirstFrame();
-                return;
-            }
-
-            CancelPendingFirstFrame();
-            WindowChrome.PlaceBelowTaskbar(_hwnd);
-            _slider.Animate(_targetRect, 255, 255, AnimationSettings.Scale(ShowDurationMs), SlideEasing.EaseOut, OnShownSettled);
-        };
-        return timer;
-    }
-
-    private void CancelPendingFirstFrame()
-    {
-        _showGeneration++;
-        if (_pendingFirstFrame is not null)
-        {
-            CompositionTarget.Rendering -= _pendingFirstFrame;
-            _pendingFirstFrame = null;
-        }
-        _firstFrameFallback?.Stop();
     }
 
     /// <summary>已经在屏幕上（可能正在收起）：直接反向滑回去。</summary>
     private void AnimateToShown(IntPtr monitor)
     {
-        CancelPendingFirstFrame();
         WorkingSetTrimmer.BeginActivity(ActivitySources.MiniWindow);
 
         // 反向时重新定位：托盘图标可能在另一块屏幕上。
@@ -674,12 +573,10 @@ public sealed partial class MiniWindow : Window
         // 不直接读 IsPointerOver：MiniPanelView 是 UserControl，该属性在
         // WinUI 的 UserControl 上不可靠（构造后常为 false），交给 Pointer 事件驱动。
         RestartAutoHideTimer();
-        VisibilitySettled?.Invoke(this, EventArgs.Empty);
     }
 
     private void AnimateToHidden()
     {
-        CancelPendingFirstFrame();
         _statsTimer.Stop();
         _autoHideTimer?.Stop();
 
@@ -702,37 +599,19 @@ public sealed partial class MiniWindow : Window
         _windowShown = false;
         _appWindow.MoveAndResize(_targetRect);
 
-        // 面板已收起、不再渲染,摘掉活动标记。
+        // 面板已收起、不再渲染，摘掉活动标记。
         //
-        // 迷你面板就是托盘入口:收起往往只是临时看一眼、几秒后又要打开。
-        // 清掉它的热页正是「每次唤起都卡」的来源,只要托盘入口存活,
-        // WorkingSetTrimmer 整体不回收工作集,这里也就不再安排回收。
+        // 不立刻回收工作集：收起往往只是临时看一眼，几秒后又要打开，
+        // 立刻交还页会让下次展开重新缺页（冷启动卡顿就是这么来的）。
+        // 交给 WorkingSetTrimmer 延迟排队，期间重新打开会自动取消。
         WorkingSetTrimmer.EndActivity(ActivitySources.MiniWindow);
-        VisibilitySettled?.Invoke(this, EventArgs.Empty);
+        WorkingSetTrimmer.ScheduleTrim("迷你面板收起");
     }
 
     private void OpenFullPanel()
     {
         Hide();
         global::ClashM.App.App.Main?.ShowAndActivate();
-    }
-
-    private void OnUpdateRequested()
-    {
-        var notice = ViewModels.AppSignals.AppUpdateAvailable;
-        if (notice is null) return;
-
-        Hide();
-        if (notice.IsReadyToInstall)
-        {
-            global::ClashM.App.App.Main?.ExitForUpdate();
-            return;
-        }
-
-        var main = global::ClashM.App.App.Main;
-        if (main is null) return;
-        main.ShowAndActivate();
-        _ = main.ShowUpdateDialogAsync();
     }
 
     // ---- 下拉关闭手势：按住空白处往下拖，跟手移动；超阈值下滑收起并关闭，否则回弹 ----
@@ -746,7 +625,6 @@ public sealed partial class MiniWindow : Window
     private void OnDragStarted()
     {
         if (!_windowShown) return;
-        CancelPendingFirstFrame();
         _slider.Cancel();
         // 拖拽全程让任务栏盖住窗口：插到任务栏在 topmost 组内的正下方，避免盖在任务栏上方。
         WindowChrome.PlaceBelowTaskbar(_hwnd);
@@ -781,10 +659,9 @@ public sealed partial class MiniWindow : Window
             SnapBackFromDrag(current);
     }
 
-    /// <summary>拖拽收起（下滑到底后隐藏复用，不再销毁重建窗口，避免下次呼出重新冷启动）。</summary>
+    /// <summary>拖拽收起（下滑到底后真正关闭），通知宿主置空引用。</summary>
     private void DismissFromDrag(Windows.Graphics.RectInt32 current)
     {
-        CancelPendingFirstFrame();
         _statsTimer.Stop();
         _autoHideTimer?.Stop();
         _wantVisible = false;
@@ -792,7 +669,22 @@ public sealed partial class MiniWindow : Window
         // 下滑前把窗口插到任务栏下层，与自然收起一致：被任务栏遮住、从底部藏入。
         WindowChrome.PlaceBelowTaskbar(_hwnd);
         var hidden = SlideMath.Hidden(current, SlideDirection.BottomUp);
-        _slider.Animate(hidden, 255, 255, AnimationSettings.Scale(DismissDurationMs), SlideEasing.EaseIn, OnHiddenSettled);
+        _slider.Animate(hidden, 255, 255, AnimationSettings.Scale(DismissDurationMs), SlideEasing.EaseIn, () =>
+        {
+            _windowShown = false;
+            _appWindow.Hide();
+            _appWindow.MoveAndResize(_targetRect);
+            _forceClose = true;
+
+            WorkingSetTrimmer.EndActivity(ActivitySources.MiniWindow);
+
+            // 通知宿主（MainWindow）把 _miniWindow 置空，避免引用失效窗口。
+            Dismissed?.Invoke(this, EventArgs.Empty);
+            Panel.ViewModel.Dispose();
+            _slider.Dispose();
+            try { WindowChrome.RemoveSubclass(_hwnd); } catch { }
+            Close();
+        });
     }
 
     /// <summary>未过阈值：平滑弹回右下角原位（不关闭）。</summary>
@@ -801,6 +693,9 @@ public sealed partial class MiniWindow : Window
         _wantVisible = true;
         _slider.Animate(_targetRect, 255, 255, AnimationSettings.Scale(SnapBackDurationMs), SlideEasing.EaseOut, OnShownSettled);
     }
+
+    /// <summary>拖拽收起关闭时触发，宿主据此清理窗口引用。</summary>
+    public event EventHandler? Dismissed;
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct POINT

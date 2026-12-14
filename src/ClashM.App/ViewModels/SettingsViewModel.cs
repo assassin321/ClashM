@@ -147,10 +147,7 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     partial void OnAppHasUpdateChanged(bool value) => OnPropertyChanged(nameof(UpdateAppButtonText));
 
-    public string UpdateAppButtonText =>
-        AppSignals.AppUpdateAvailable?.IsReadyToInstall == true
-            ? "重启以更新"
-            : (AppHasUpdate ? "立即更新" : "更新");
+    public string UpdateAppButtonText => AppHasUpdate ? "一键更新" : "更新";
 
     [ObservableProperty]
     public partial bool SilentStart { get; set; }
@@ -585,16 +582,8 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     partial void OnAutoQuitWithoutCoreDelayChanged(int value)
     {
-        if (_loading || _reverting) return;
-        if (value < 0)
-        {
-            // 非法值:回退到已保存值并提示,避免「界面已改、值未存、无反馈」。
-            StatusText = "该值不能为负数";
-            var saved = _host.Settings.GetIntAsync("ui.autoQuitWithoutCoreDelay", 30).GetAwaiter().GetResult();
-            _reverting = true;
-            try { AutoQuitWithoutCoreDelay = saved; } finally { _reverting = false; }
-            return;
-        }
+        if (_loading) return;
+        if (value < 0) return;
         _ = _host.Settings.SetIntAsync("ui.autoQuitWithoutCoreDelay", value);
     }
 
@@ -761,21 +750,14 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     partial void OnMixedPortChanged(string value)
     {
-        if (_loading || _reverting) return;
-        if (!int.TryParse(value, out var mp) || mp is <= 0 or >= 65536)
-        {
-            StatusText = "端口必须是 1-65535 之间的整数";
-            RevertPort(nameof(MixedPort), "core.mixedPort", 7890);
-            return;
-        }
-        if (mp is > 0 and < 65536)
+        if (_loading) return;
+        if (int.TryParse(value, out var mp) && mp is > 0 and < 65536)
         {
             // 与控制器端口相同时，内核会先占用它给 RESTful API，
             // 混合端口绑定失败 → 系统代理指向一个不代理的端口，表现为完全断网。
             if (int.TryParse(ControllerPort, out var cp) && cp == mp)
             {
                 StatusText = "混合端口不能与控制器端口相同";
-                RevertPort(nameof(MixedPort), "core.mixedPort", 7890);
                 return;
             }
             _ = _host.Settings.SetIntAsync("core.mixedPort", mp);
@@ -785,43 +767,16 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     partial void OnControllerPortChanged(string value)
     {
-        if (_loading || _reverting) return;
-        if (!int.TryParse(value, out var cp) || cp is <= 0 or >= 65536)
-        {
-            StatusText = "端口必须是 1-65535 之间的整数";
-            RevertPort(nameof(ControllerPort), "core.controllerPort", 9090);
-            return;
-        }
-        if (cp is > 0 and < 65536)
+        if (_loading) return;
+        if (int.TryParse(value, out var cp) && cp is > 0 and < 65536)
         {
             if (int.TryParse(MixedPort, out var mp) && mp == cp)
             {
                 StatusText = "控制器端口不能与混合端口相同";
-                RevertPort(nameof(ControllerPort), "core.controllerPort", 9090);
                 return;
             }
             _ = _host.Settings.SetIntAsync("core.controllerPort", cp);
             StatusText = "端口已保存，重启内核后生效";
-        }
-    }
-
-    private bool _reverting;
-
-    private void RevertPort(string propertyName, string settingKey, int fallback)
-    {
-        var saved = _host.Settings.GetIntAsync(settingKey, fallback).GetAwaiter().GetResult();
-        _reverting = true;
-        try
-        {
-            switch (propertyName)
-            {
-                case nameof(MixedPort): MixedPort = saved.ToString(); break;
-                case nameof(ControllerPort): ControllerPort = saved.ToString(); break;
-            }
-        }
-        finally
-        {
-            _reverting = false;
         }
     }
 
@@ -1037,18 +992,16 @@ public sealed partial class SettingsViewModel : ObservableObject
     [RelayCommand]
     private async Task UpdateKernelAsync()
     {
-        if (IsKernelBusy) return;
         IsKernelBusy = true;
         KernelProgressVisible = true;
         KernelProgress = 0;
         KernelStatusText = "正在下载内核…";
 
-        var wasRunning = false;
+        var wasRunning = _host.Core.State == CoreState.Running;
+        if (wasRunning) await _host.Core.StopAsync();
+
         try
         {
-            wasRunning = _host.Core.State == CoreState.Running;
-            if (wasRunning) await _host.Core.StopAsync();
-
             var target = LatestKernelVersion;
             if (string.IsNullOrEmpty(target) || target == "—")
             {
@@ -1096,10 +1049,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         {
             KernelProgressVisible = false;
             IsKernelBusy = false;
-            if (wasRunning)
-            {
-                try { await _host.Core.StartAsync(); } catch { }
-            }
+            if (wasRunning) await _host.Core.StartAsync();
         }
     }
 
@@ -1113,8 +1063,9 @@ public sealed partial class SettingsViewModel : ObservableObject
             KernelVersions.Clear();
             foreach (var v in versions) KernelVersions.Add(v);
             if (KernelVersions.Count > 0)
-                SelectedKernelVersion = KernelVersions.FirstOrDefault(v =>
-                    string.Equals(v, LatestKernelVersion, StringComparison.OrdinalIgnoreCase)) ?? KernelVersions[0];
+                SelectedKernelVersion = string.Equals(KernelVersions[0], LatestKernelVersion, StringComparison.OrdinalIgnoreCase)
+                    ? KernelVersions[0]
+                    : KernelVersions[0];
         }
         catch
         {
@@ -1127,18 +1078,16 @@ public sealed partial class SettingsViewModel : ObservableObject
         var target = SelectedKernelVersion;
         if (string.IsNullOrEmpty(target)) return;
 
-        if (IsKernelBusy) return;
         IsKernelBusy = true;
         KernelProgressVisible = true;
         KernelProgress = 0;
         KernelStatusText = $"正在下载内核 {target}…";
 
-        var wasRunning = false;
+        var wasRunning = _host.Core.State == CoreState.Running;
+        if (wasRunning) await _host.Core.StopAsync();
+
         try
         {
-            wasRunning = _host.Core.State == CoreState.Running;
-            if (wasRunning) await _host.Core.StopAsync();
-
             var progress = new Progress<double>(p =>
             {
                 KernelProgress = p * 100;
@@ -1175,10 +1124,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         {
             KernelProgressVisible = false;
             IsKernelBusy = false;
-            if (wasRunning)
-            {
-                try { await _host.Core.StartAsync(); } catch { }
-            }
+            if (wasRunning) await _host.Core.StartAsync();
         }
     }
 
@@ -1187,11 +1133,8 @@ public sealed partial class SettingsViewModel : ObservableObject
     {
         try
         {
-            var ok = await Task.Run(() => _host.Elevated.LaunchElevatedHost());
-            // 提权宿主创建管道需要时间,轮询等待就绪而非固定延时。
-            var deadline = DateTime.UtcNow.AddSeconds(6);
-            while (DateTime.UtcNow < deadline && !_host.Elevated.IsElevatedHostRunning)
-                await Task.Delay(200);
+            var ok = _host.Elevated.LaunchElevatedHost();
+            await Task.Delay(1200);
             ElevatedHostStatus = _host.Elevated.IsElevatedHostRunning ? "运行中" : "未运行";
             StatusText = ok ? "已请求管理员权限启动提权宿主" : "提权宿主启动失败";
         }
@@ -1348,20 +1291,13 @@ public sealed partial class SettingsViewModel : ObservableObject
         var main = global::ClashM.App.App.Main;
         if (main is null) return;
 
-        if (AppSignals.AppUpdateAvailable?.IsReadyToInstall == true)
-        {
-            AppStatusText = "正在重启更新…";
-            main.ExitForUpdate();
-            return;
-        }
-
         IsAppBusy = true;
         AppProgress = 0;
         AppProgressVisible = true;
         AppStatusText = "正在下载更新…";
         try
         {
-            var progress = new Progress<double>(p => AppProgress = p * 100);
+            var progress = new Progress<double>(p => AppProgress = p);
             var info = await _host.AppUpdate.PrepareUpdateAsync(progress);
             if (info.Error is not null)
             {
@@ -1386,38 +1322,11 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     private void ApplyCachedAppUpdate()
     {
-        var notice = AppSignals.AppUpdateAvailable;
         var info = global::ClashM.Core.Services.AppUpdateService.LastResult;
-        if (notice is not null)
-        {
-            LatestAppVersion = notice.Version;
-            AppHasUpdate = true;
-            OnPropertyChanged(nameof(UpdateAppButtonText));
-            if (notice.IsReadyToInstall)
-            {
-                AppStatusText = $"v{notice.Version} 已下载并校验完成，随时可重启安装";
-                AppProgressVisible = false;
-                return;
-            }
-            if (notice.DownloadProgress is { } p)
-            {
-                AppStatusText = $"正在后台下载 v{notice.Version}… {p * 100:0}%";
-                AppProgress = p * 100;
-                AppProgressVisible = true;
-                return;
-            }
-            AppStatusText = $"发现新版本 v{notice.Version}";
-            AppProgressVisible = false;
-            return;
-        }
-
         if (info is null) return;
         LatestAppVersion = info.LatestVersion ?? "—";
         AppHasUpdate = info.HasUpdate;
-        OnPropertyChanged(nameof(UpdateAppButtonText));
         if (info.Error is not null) AppStatusText = $"检查失败：{info.Error}";
-        else if (info.HasUpdate && !string.IsNullOrEmpty(info.LatestVersion)) AppStatusText = $"发现新版本 v{info.LatestVersion}";
-        else AppStatusText = "已是最新版本";
     }
 
     [ObservableProperty]

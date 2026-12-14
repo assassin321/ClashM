@@ -273,7 +273,7 @@ public sealed partial class ProfilesPage : Page
             var rawInterval = intervalBox.Value;
             var interval = double.IsNaN(rawInterval) ? 1440 : (int)Math.Clamp(rawInterval, 360, 43200);
             await host.Settings.SetIntAsync($"profile.refreshInterval.{row.Id}", interval);
-    
+            
             await host.Overrides.SetProfileOverridesAsync(row.Id, selectedIds);
             if (row.IsActive)
                 await host.ApplyActiveProfileAsync();

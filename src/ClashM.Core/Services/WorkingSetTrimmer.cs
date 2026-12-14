@@ -80,24 +80,13 @@ public static class WorkingSetTrimmer
     private static bool _hasTrimmed;
 
     /// <summary>
-    /// 是否保留托盘入口(迷你面板)的热页。
+    /// 用户是否明确要求「常驻时把工作集压到最低」。
     ///
-    /// 托盘入口与主窗口共用同一批原生页(交换链、着色器缓存、字形纹理)。
-    /// 只要托盘入口还活着,<c>EmptyWorkingSet</c> 就会把它的热页一起剥走,
-    /// 下次点托盘唤起必须从页文件重新缺页——这正是「冷唤起卡顿」。
-    /// 所以此时跳过工作集回收,把用户下一个动作要用的那部分页保住;
-    /// 主窗口的内存仍通过释放页面树 + GC 交还。
-    ///
-    /// 代价:托盘常驻时工作集不再压到个位数,而是停在托盘入口的热页规模。
-    /// 这是「省几十兆」与「点一下立刻弹出」之间的取舍,当前选择后者。
+    /// 默认策略是只在系统内存紧张时才回收，因为回收会让下次展开重新缺页。
+    /// 但主窗口收进托盘时，用户的意图很明确——不要占着内存；
+    /// 此时即便物理内存充裕也照常回收，代价只是下次点开托盘多几次缺页。
     /// </summary>
-    private static bool _keepWarm;
-
-    /// <summary>打开/关闭「保留托盘入口热页」。托盘入口创建时打开,退出时关闭。</summary>
-    public static void SetKeepWarm(bool keep)
-    {
-        lock (Gate) _keepWarm = keep;
-    }
+    private static bool _preferLowMemory;
 
     /// <summary>
     /// 当前是否有界面正在渲染。
@@ -187,9 +176,6 @@ public static class WorkingSetTrimmer
     {
         lock (Gate)
         {
-            // 托盘入口还活着就不动工作集:保住它的热页比省几十兆更值。
-            if (_keepWarm) return false;
-
             if (!force)
             {
                 if (HasRecentActivity()) return false;
@@ -271,10 +257,11 @@ public static class WorkingSetTrimmer
     /// 物理内存明明充裕时这么做纯粹是自己制造卡顿。
     ///
     /// 阈值取 3 GB：低于这个量系统本身就开始感到压力，
-    /// 这时候交还几十兆是有意义的。
+    /// 这时候交还几十兆是有意义的。用户显式要求低内存时也同意义。
     /// </summary>
     private static bool MemoryPressure()
     {
+        if (Volatile.Read(ref _preferLowMemory)) return true;
         var available = AvailableBytes();
         return available >= 0 && available < 3L * 1024 * 1024 * 1024;
     }
@@ -308,6 +295,19 @@ public static class WorkingSetTrimmer
         {
             _deferredTrim?.Change(Timeout.Infinite, Timeout.Infinite);
         }
+    }
+
+    /// <summary>
+    /// 开启/关闭「常驻也保持低占用」。
+    ///
+    /// 开启后 <see cref="ScheduleTrim"/> 与空闲看门狗不再受物理内存余量限制，
+    /// 只要界面没有渲染活动就回收。主窗口收进托盘时打开，重新显示时关掉，
+    /// 这样常见使用流（打开 → 看 → 收起）能在托盘期间把占用压到最低。
+    /// </summary>
+    public static void SetPreferLowMemory(bool value)
+    {
+        Volatile.Write(ref _preferLowMemory, value);
+        if (!value) CancelScheduledTrim();
     }
 
     private static void RunDeferredTrim(string reason)
@@ -358,19 +358,8 @@ public static class WorkingSetTrimmer
     public static void CompactAndTrim(string reason)
     {
         if (IsUiActive) return;
-
-        bool keepWarm;
-        lock (Gate) keepWarm = _keepWarm;
-
         try
         {
-            if (keepWarm)
-            {
-                // 托盘入口存活期间使用非阻塞 GC，避免在用户刚点托盘时阻塞 UI 线程。
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false, compacting: false);
-                return;
-            }
-
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
             GC.WaitForPendingFinalizers();

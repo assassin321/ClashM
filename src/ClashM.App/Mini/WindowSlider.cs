@@ -83,8 +83,10 @@ internal sealed class WindowSlider : IDisposable
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_NOOWNERZORDER = 0x0200;
-    private const uint SWP_NOSENDCHANGING = 0x0400;
     private const uint SWP_ASYNCWINDOWPOS = 0x4000;
+
+    private const int MaxFrameRate = 120;
+    private const double FrameIntervalMs = 1000.0 / MaxFrameRate;
 
     /// <summary>
     /// 打断后最短时长。
@@ -170,9 +172,6 @@ internal sealed class WindowSlider : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            // 失效在途动画的完成回调:窗口已销毁,回调再去操作 AppWindow 会抛 COM 异常。
-            _generation++;
-            _onCompleted = null;
         }
 
         SetSignal();
@@ -265,12 +264,7 @@ internal sealed class WindowSlider : IDisposable
             }
 
             if (onCompleted is not null)
-            {
-                var cancelled = false;
-                lock (_gate) cancelled = _disposed;
-                if (!cancelled)
-                    _ = _dispatcher.TryEnqueue(() => onCompleted());
-            }
+                _ = _dispatcher.TryEnqueue(() => onCompleted());
         }
     }
 
@@ -319,15 +313,8 @@ internal sealed class WindowSlider : IDisposable
         _ = timeBeginPeriod(1);
         try
         {
-            // 先对齐到一次 DWM VSync 再启动计时器：
-            // 1. 吸收工作线程刚唤醒/GPU 刚退出空闲态的首次同步延迟，避免吃掉动画前段缓动；
-            // 2. 之后每帧由 DwmFlush() 与合成器 VSync 1:1 同步，消除 Thread.Sleep 与刷新率
-            //    相位错开导致的微卡顿，同时在低性能/集显设备上获得天然背压，不会把队列刷爆。
-            WaitNextVSync();
-
             var clock = Stopwatch.StartNew();
-            var lastRect = from;
-            var lastAlpha = fromAlpha;
+            var frame = 0;
 
             while (true)
             {
@@ -357,16 +344,23 @@ internal sealed class WindowSlider : IDisposable
 
                 var alpha = (int)Math.Round(fromAlpha + (toAlpha - fromAlpha) * eased);
 
-                if (rect.X != lastRect.X || rect.Y != lastRect.Y
-                    || rect.Width != lastRect.Width || rect.Height != lastRect.Height
-                    || (alphaMoves && alpha != lastAlpha))
-                {
-                    ApplyFrame(rect, alpha, alphaMoves, async: true, sizeFixed);
-                    lastRect = rect;
-                    lastAlpha = alpha;
-                }
+                ApplyFrame(rect, alpha, alphaMoves, async: true, sizeFixed);
 
-                WaitNextVSync();
+                frame++;
+                var nextDeadline = Math.Min(effective, frame * FrameIntervalMs);
+                var wait = nextDeadline - clock.Elapsed.TotalMilliseconds;
+
+                if (wait > 1.0)
+                {
+                    Thread.Sleep((int)Math.Round(wait));
+                }
+                else
+                {
+                    // 落后于帧计划时不要空转：空转会让后面的帧全部挤在一起，
+                    // 动画看起来是"前半段卡、后半段瞬移"。
+                    // 让出一小段时间，把节奏拉回来。
+                    Thread.Sleep(1);
+                }
             }
         }
         finally
@@ -376,30 +370,11 @@ internal sealed class WindowSlider : IDisposable
     }
 
     /// <summary>
-    /// 等待下一次 DWM 合成 VSync。
-    /// DwmFlush 失败或立即返回（例如远程桌面、锁屏或驱动异常）时退回短睡眠，避免空转吃满 CPU。
-    /// </summary>
-    private static void WaitNextVSync()
-    {
-        var start = Stopwatch.GetTimestamp();
-        var hr = DwmFlush();
-        if (hr != 0)
-        {
-            Thread.Sleep(4);
-            return;
-        }
-
-        var elapsedMs = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
-        if (elapsedMs < 1.5)
-            Thread.Sleep(4);
-    }
-
-    /// <summary>
     /// 应用一帧。
     ///
-    /// 中间帧一律带 <c>SWP_ASYNCWINDOWPOS | SWP_NOSENDCHANGING</c>：
-    /// 同步的 SetWindowPos 会 SendMessage 到窗口所属线程，UI 线程只要忙就会把工作线程堵住；
-    /// 跳过 WM_WINDOWPOSCHANGING 可把每帧跨线程消息开销减半。
+    /// 中间帧一律带 <c>SWP_ASYNCWINDOWPOS</c>：同步的 SetWindowPos 会
+    /// SendMessage 到窗口所属线程，UI 线程只要正在排版（展开首帧正是最忙的时候）
+    /// 就会把这个线程一起堵住，表现是动画一顿一顿。
     ///
     /// 整段动画尺寸不变时（纯位移，即展开/收起）再带上 <c>SWP_NOSIZE</c>：
     /// 每次都声明同一个尺寸仍会让窗口走一遍 size 变更流程，
@@ -411,15 +386,12 @@ internal sealed class WindowSlider : IDisposable
     private void ApplyFrame(RectInt32 rect, int alpha, bool applyAlpha, bool async, bool sizeFixed)
     {
         var flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        if (async) flags |= SWP_ASYNCWINDOWPOS | SWP_NOSENDCHANGING;
+        if (async) flags |= SWP_ASYNCWINDOWPOS;
         if (sizeFixed) flags |= SWP_NOSIZE;
 
         _ = SetWindowPos(_hwnd, IntPtr.Zero, rect.X, rect.Y, rect.Width, rect.Height, flags);
         if (applyAlpha) WindowChrome.SetWindowAlpha(_hwnd, alpha);
     }
-
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmFlush();
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,

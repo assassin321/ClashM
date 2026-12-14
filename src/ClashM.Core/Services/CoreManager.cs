@@ -30,9 +30,6 @@ public interface ICoreManager : IDisposable
     string? LastError { get; }
     CorePaths Paths { get; }
     IMihomoApiClient? Api { get; }
-
-    /// <summary>PAC 模式下恢复系统代理的回调(由宿主注入:启动 PacServer 并写 AutoConfigURL)。</summary>
-    Func<int, bool>? RestorePacProxy { get; set; }
     bool IsElevatedMode { get; }
 
     bool ConnectionsWanted { get; }
@@ -73,7 +70,6 @@ public sealed class CoreManager : ICoreManager
 
     private IMihomoApiClient? _api;
     private CancellationTokenSource? _streamCts;
-    private CancellationTokenSource? _connectionsCts;
     private CoreState _state = CoreState.Stopped;
     private string? _version;
     private string? _lastError;
@@ -81,9 +77,6 @@ public sealed class CoreManager : ICoreManager
     private bool _restoreSystemProxyAfterStart;
 
     public CorePaths Paths { get; }
-
-    /// <summary>PAC 模式下恢复系统代理的回调(由宿主注入:启动 PacServer 并写 AutoConfigURL)。</summary>
-    public Func<int, bool>? RestorePacProxy { get; set; }
     public CoreState State => _state;
     public string? Version => _version;
     public string? LastError => _lastError;
@@ -101,11 +94,7 @@ public sealed class CoreManager : ICoreManager
     /// </summary>
     public bool ConnectionsWanted => Volatile.Read(ref _connectionsWanted) > 0;
 
-    public void AddConnectionsConsumer()
-    {
-        Interlocked.Increment(ref _connectionsWanted);
-        EnsureConnectionsStream();
-    }
+    public void AddConnectionsConsumer() => Interlocked.Increment(ref _connectionsWanted);
 
     public void RemoveConnectionsConsumer()
     {
@@ -113,11 +102,7 @@ public sealed class CoreManager : ICoreManager
         {
             var current = Volatile.Read(ref _connectionsWanted);
             if (current <= 0) return;
-            if (Interlocked.CompareExchange(ref _connectionsWanted, current - 1, current) == current)
-            {
-                if (current - 1 <= 0) StopConnectionsStream();
-                return;
-            }
+            if (Interlocked.CompareExchange(ref _connectionsWanted, current - 1, current) == current) return;
         }
     }
 
@@ -125,31 +110,7 @@ public sealed class CoreManager : ICoreManager
     public event EventHandler<TrafficSnapshot>? TrafficUpdated;
     public event EventHandler<MemorySnapshot>? MemoryUpdated;
     public event EventHandler<ConnectionsSnapshot>? ConnectionsUpdated;
-
-    private readonly object _logGate = new();
-    private EventHandler<LogEntry>? _logReceived;
-    private int _logSubscribers;
-    private CancellationTokenSource? _logCts;
-
-    public event EventHandler<LogEntry>? LogReceived
-    {
-        add
-        {
-            if (value is null) return;
-            lock (_logGate) _logReceived += value;
-            if (Interlocked.Increment(ref _logSubscribers) == 1) EnsureLogStream();
-        }
-        remove
-        {
-            if (value is null) return;
-            lock (_logGate) _logReceived -= value;
-            if (Interlocked.Decrement(ref _logSubscribers) <= 0)
-            {
-                Interlocked.Exchange(ref _logSubscribers, 0);
-                StopLogStream();
-            }
-        }
-    }
+    public event EventHandler<LogEntry>? LogReceived;
 
     public CoreManager(IMihomoProcessManager process, ISettingsService settings, IElevatedClient elevated, ISystemProxyService systemProxy, CorePaths paths)
     {
@@ -317,22 +278,13 @@ public sealed class CoreManager : ICoreManager
 
         if (!_elevated.IsElevatedHostRunning)
         {
-            var launched = await Task.Run(() => _elevated.LaunchElevatedHost(), ct).ConfigureAwait(false);
-            if (!launched)
+            if (!_elevated.LaunchElevatedHost())
             {
                 _lastError = _elevated.LaunchError
                     ?? "提权宿主启动失败（可能拒绝了 UAC 授权）";
                 return false;
             }
-            // 提权宿主创建管道需要时间,轮询等待就绪而非固定延时,并提供明确的失败原因。
-            var deadline = DateTime.UtcNow.AddSeconds(6);
-            while (DateTime.UtcNow < deadline && !_elevated.IsElevatedHostRunning)
-                await Task.Delay(200, ct).ConfigureAwait(false);
-            if (!_elevated.IsElevatedHostRunning)
-            {
-                _lastError = "提权宿主已启动但管道未就绪(可能被安全软件拦截)";
-                return false;
-            }
+            await Task.Delay(1200, ct).ConfigureAwait(false);
         }
 
         var response = await _elevated
@@ -398,75 +350,8 @@ public sealed class CoreManager : ICoreManager
             _ = RunStreamAsync(() => api.StartTrafficStreamAsync(s => { TrafficUpdated?.Invoke(this, s); return Task.CompletedTask; }, ct), ct);
             _ = RunStreamAsync(() => api.StartMemoryStreamAsync(s => { MemoryUpdated?.Invoke(this, s); return Task.CompletedTask; }, ct), ct);
             _ = RunStreamAsync(() => PollConnectionsAsync(api, ct), ct);
-            if (Volatile.Read(ref _logSubscribers) > 0)
-                StartLogStreamLocked(api);
-            if (ConnectionsWanted)
-                StartConnectionsStreamLocked(api);
+            _ = RunStreamAsync(() => api.StartLogStreamAsync(s => { LogReceived?.Invoke(this, s); return Task.CompletedTask; }, ct), ct);
         }
-    }
-
-    private void EnsureLogStream()
-    {
-        lock (_streamGate)
-        {
-            if (_logCts is not null) return;
-            var api = _api;
-            if (api is null || _state != CoreState.Running) return;
-            StartLogStreamLocked(api);
-        }
-    }
-
-    private void StopLogStream()
-    {
-        lock (_streamGate) StopLogStreamLocked();
-    }
-
-    private void StartLogStreamLocked(IMihomoApiClient api)
-    {
-        if (_logCts is not null) return;
-        var cts = new CancellationTokenSource();
-        _logCts = cts;
-        var ct = cts.Token;
-        _ = RunStreamAsync(() => api.StartLogStreamAsync(s => { _logReceived?.Invoke(this, s); return Task.CompletedTask; }, ct), ct);
-    }
-
-    private void EnsureConnectionsStream()
-    {
-        lock (_streamGate)
-        {
-            if (_connectionsCts is not null) return;
-            var api = _api;
-            if (api is null || _state != CoreState.Running || !ConnectionsWanted) return;
-            StartConnectionsStreamLocked(api);
-        }
-    }
-
-    private void StopConnectionsStream()
-    {
-        lock (_streamGate) StopConnectionsStreamLocked();
-    }
-
-    private void StartConnectionsStreamLocked(IMihomoApiClient api)
-    {
-        if (_connectionsCts is not null) return;
-        var cts = new CancellationTokenSource();
-        _connectionsCts = cts;
-        var ct = cts.Token;
-        _ = RunStreamAsync(() => api.StartConnectionsStreamAsync(s => { ConnectionsUpdated?.Invoke(this, s); return Task.CompletedTask; }, ct), ct);
-    }
-
-    private void StopConnectionsStreamLocked()
-    {
-        if (_connectionsCts is null) return;
-        try
-        {
-            _connectionsCts.Cancel();
-            _connectionsCts.Dispose();
-        }
-        catch
-        {
-        }
-        _connectionsCts = null;
     }
 
     private async Task PollConnectionsAsync(IMihomoApiClient api, CancellationToken ct)
@@ -477,7 +362,7 @@ public sealed class CoreManager : ICoreManager
             // 每秒拉一次完整连接列表要反序列化几百 KB 的 JSON，分配出来的页会很快
             // 把刚交还的工作集又填满——这正是「隐藏后内存数字过一会儿又涨回去」的主因。
             // 没人看的时候把频率降到 30 秒一次，只够流量记录取样，不再制造分配风暴。
-            if (!ConnectionsWanted)
+            if (ConnectionsWanted)
             {
                 try
                 {
@@ -495,7 +380,8 @@ public sealed class CoreManager : ICoreManager
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                var period = ConnectionsWanted ? TimeSpan.FromSeconds(1) : TimeSpan.FromSeconds(30);
+                await Task.Delay(period, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -537,8 +423,6 @@ public sealed class CoreManager : ICoreManager
 
     private void StopStreamsLocked()
     {
-        StopLogStreamLocked();
-        StopConnectionsStreamLocked();
         if (_streamCts is null) return;
         try
         {
@@ -549,20 +433,6 @@ public sealed class CoreManager : ICoreManager
         {
         }
         _streamCts = null;
-    }
-
-    private void StopLogStreamLocked()
-    {
-        if (_logCts is null) return;
-        try
-        {
-            _logCts.Cancel();
-            _logCts.Dispose();
-        }
-        catch
-        {
-        }
-        _logCts = null;
     }
 
     public async Task StopAsync(CancellationToken ct = default)
@@ -582,44 +452,14 @@ public sealed class CoreManager : ICoreManager
     }
 
     /// <summary>
-    /// 为「重启」而停内核：保留指向本机的系统代理，避免关掉再写回来的真空窗口。
-    /// 仅 <see cref="ApplyConfigAsync"/> 这类马上要 StartAsync 的场景使用。
-    /// </summary>
-    private async Task StopForRestartAsync(CancellationToken ct)
-    {
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (_state == CoreState.Stopped) return;
-            SetState(CoreState.Stopping, _version, null);
-            await CleanupLockedAsync(ct, keepSystemProxy: true).ConfigureAwait(false);
-            SetState(CoreState.Stopped, null, null);
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    /// <summary>
     /// 停内核并清理相关资源。<b>调用方必须已持有 <see cref="_gate"/></b>，
     /// 这样 StartAsync 的失败分支可以复用它而不重入锁。
     /// </summary>
-    /// <param name="keepSystemProxy">
-    /// 是否为"马上还要起来"的重启场景。为 true 时<b>不关</b>指向本机的系统代理：
-    /// 关掉再写回来中间有个真空窗口（实测约 1 秒），这期间托盘刷新就会把图标
-    /// 掉成"无代理"，而代理恢复后没有任何事件会再刷一次图标。
-    /// 只有用户主动停止内核时才关——那时端口确实不会再监听。
-    /// </param>
-    private async Task CleanupLockedAsync(CancellationToken ct, bool keepSystemProxy = false)
+    private async Task CleanupLockedAsync(CancellationToken ct)
     {
         // 内核一停，指向本机混合端口的系统代理就会让主机断网，因此同步关闭。
         // 记录原状态，供随后的 StartAsync（重启场景）恢复。
-        // 重启场景直接跳过：见 keepSystemProxy 的说明。
-        if (!keepSystemProxy)
-            _restoreSystemProxyAfterStart = TryDisableOwnSystemProxy();
-        else
-            _restoreSystemProxyAfterStart = false;
+        _restoreSystemProxyAfterStart = TryDisableOwnSystemProxy();
 
         lock (_streamGate) StopStreamsLocked();
 
@@ -678,15 +518,9 @@ public sealed class CoreManager : ICoreManager
         try
         {
             var port = _settings.GetIntAsync("core.mixedPort", 7890).GetAwaiter().GetResult();
-            var mode = _settings.GetAsync("ui.systemProxyMode").GetAwaiter().GetResult() ?? "manual";
-            // PAC 模式下必须重启 PAC 服务并写回 AutoConfigURL,
-            // 否则热重载失败兜底重启会把 PAC 静默降级成手动代理。
-            if (mode == "pac" && RestorePacProxy is not null && RestorePacProxy(port))
-            {
-                _ = SystemProxyState.SetDesiredAsync(_settings, true);
-                return;
-            }
-
+            // 内核重启（同一进程内）的恢复：无条件写回手动代理。
+            // PAC 模式由 PacServer 常驻监听，AutoConfigURL 在 StopAsync 时被清掉，
+            // 这里统一回到手动代理即可；App 层随后会按真实开关状态同步界面。
             _systemProxy.Enable($"127.0.0.1:{port}", SystemProxyState.Bypass);
 
             // 这一步是"重启内核后把代理开回来"，属于用户意图为开启的情况，
@@ -749,7 +583,7 @@ public sealed class CoreManager : ICoreManager
             await _restartGate.WaitAsync(timeout.Token).ConfigureAwait(false);
             try
             {
-                await StopForRestartAsync(timeout.Token).ConfigureAwait(false);
+                await StopAsync(timeout.Token).ConfigureAwait(false);
                 if (await StartAsync(timeout.Token).ConfigureAwait(false))
                 {
                     Log("[CoreManager] 内核已重启，新配置生效。");
@@ -778,40 +612,18 @@ public sealed class CoreManager : ICoreManager
 
     public async Task<bool> RestartAsync(CancellationToken ct = default)
     {
-        await StopForRestartAsync(ct).ConfigureAwait(false);
+        await StopAsync(ct).ConfigureAwait(false);
         return await StartAsync(ct).ConfigureAwait(false);
     }
 
     private void OnProcessExited(object? sender, CoreProcessExitedEventArgs e)
     {
+        lock (_streamGate) StopStreamsLocked();
         if (_state is CoreState.Stopping or CoreState.Stopped) return;
-        var exitCode = e.ExitCode;
-        var lastError = e.LastError;
-
-        // 崩溃路径必须和主动停止一样清理:关掉指向已死端口的系统代理、释放 HttpClient、
-        // 停流,否则主机断网而界面只报一个内核错误。
-        _ = Task.Run(async () =>
-        {
-            await _gate.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                if (_state is CoreState.Stopping or CoreState.Stopped) return;
-                await CleanupLockedAsync(CancellationToken.None).ConfigureAwait(false);
-                SetState(CoreState.Error, _version,
-                    string.IsNullOrWhiteSpace(lastError)
-                        ? $"内核进程已退出（代码 {exitCode}）"
-                        : $"内核进程已退出（代码 {exitCode}）：{lastError}");
-            }
-            catch (Exception ex)
-            {
-                Log($"[CoreManager] 内核退出后清理失败:{ex.Message}");
-                SetState(CoreState.Error, _version, $"内核进程已退出（代码 {exitCode}）");
-            }
-            finally
-            {
-                _gate.Release();
-            }
-        });
+        SetState(CoreState.Error, _version,
+            string.IsNullOrWhiteSpace(e.LastError)
+                ? $"内核进程已退出（代码 {e.ExitCode}）"
+                : $"内核进程已退出（代码 {e.ExitCode}）：{e.LastError}");
     }
 
     private void OnWatchdog(object? state)

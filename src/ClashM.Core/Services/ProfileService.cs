@@ -12,7 +12,7 @@ public sealed record ProfileItem(
     string FilePath,
     string? SubscriptionUserInfo,
     bool IsActive,
-    long SortOrder,
+    int SortOrder,
     string UpdatedAt)
 {
     public string KindText => Kind switch
@@ -54,62 +54,29 @@ public interface IProfileService
 public sealed class ProfileService : IProfileService
 {
     private static readonly object ClientGate = new();
-    private static ClientSlot? _slot;
+    private static HttpClient? _http;
+    private static bool _httpUsesProxy = true;
 
-    private static ClientSlot RentClient()
+    /// <summary>
+    /// 取订阅用的 HttpClient，并在「是否经代理」开关变化时重建。
+    ///
+    /// 代理对象是在 HttpClientHandler 构造时绑定的，运行期改 DownloadProxy 的开关
+    /// 不会影响已经建好的 handler。不重建的话，用户切换开关后必须重启程序才生效——
+    /// 这类「改了设置没反应」的问题排查成本很高，这里直接换实例。
+    /// 旧实例不 Dispose：可能还有并发请求在用它，交给 GC 回收即可（切换是低频操作）。
+    /// </summary>
+    private static HttpClient Http
     {
-        lock (ClientGate)
+        get
         {
             var useProxy = DownloadProxy.SubscriptionUseProxy;
-            if (_slot is null || _slot.UsesProxy != useProxy)
+            lock (ClientGate)
             {
-                _slot?.Retire();
-                _slot = new ClientSlot(useProxy);
-            }
-            _slot.Enter();
-            return _slot;
-        }
-    }
+                if (_http is not null && _httpUsesProxy == useProxy) return _http;
 
-    private sealed class ClientSlot
-    {
-        private int _inUse;
-        private int _retired;
-        private int _disposed;
-
-        public ClientSlot(bool usesProxy)
-        {
-            UsesProxy = usesProxy;
-            Client = CreateClient(usesProxy);
-        }
-
-        public bool UsesProxy { get; }
-        public HttpClient Client { get; }
-
-        public void Enter() => Interlocked.Increment(ref _inUse);
-
-        public void Exit()
-        {
-            if (Interlocked.Decrement(ref _inUse) == 0 && Volatile.Read(ref _retired) == 1)
-                DisposeOnce();
-        }
-
-        public void Retire()
-        {
-            Interlocked.Exchange(ref _retired, 1);
-            if (Volatile.Read(ref _inUse) == 0)
-                DisposeOnce();
-        }
-
-        private void DisposeOnce()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            try
-            {
-                Client.Dispose();
-            }
-            catch
-            {
+                _http = CreateClient(useProxy);
+                _httpUsesProxy = useProxy;
+                return _http;
             }
         }
     }
@@ -136,7 +103,6 @@ public sealed class ProfileService : IProfileService
             // 而「订阅不走代理」的开关应当是完全直连。
             Proxy = DownloadProxy.CreateForSubscription(),
             UseProxy = useProxy,
-            AutomaticDecompression = System.Net.DecompressionMethods.All,
         })
         {
             Timeout = Timeout.InfiniteTimeSpan,
@@ -145,7 +111,7 @@ public sealed class ProfileService : IProfileService
         return client;
     }
 
-    private const string DefaultUserAgent = "clash-verge/v1.0.0 ClashM/0.1.0";
+    private const string DefaultUserAgent = "clash.meta";
     private const int DefaultTimeoutSeconds = 60;
 
     /// <summary>读取订阅请求的 User-Agent 与超时，均可在设置里覆盖。</summary>
@@ -167,20 +133,11 @@ public sealed class ProfileService : IProfileService
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linked.CancelAfter(timeout);
 
-        var slot = RentClient();
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            try { request.Headers.UserAgent.ParseAdd(ua); }
-            catch (FormatException) { request.Headers.UserAgent.ParseAdd(DefaultUserAgent); }
-            using var response = await slot.Client.SendAsync(request, linked.Token).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-            return await response.Content.ReadAsStringAsync(linked.Token).ConfigureAwait(false);
-        }
-        finally
-        {
-            slot.Exit();
-        }
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.UserAgent.ParseAdd(ua);
+        using var response = await Http.SendAsync(request, linked.Token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsStringAsync(linked.Token).ConfigureAwait(false);
     }
 
     private static string SafeFileName(string name)
@@ -190,9 +147,7 @@ public sealed class ProfileService : IProfileService
         foreach (var c in name)
             sb.Append(invalid.Contains(c) ? '_' : c);
         var result = sb.ToString().Trim();
-        if (result.Length == 0) result = "profile";
-        // 名称可能来自外部(Profile-Title/文件名),过长会让整套路径超出 Windows 上限。
-        return result.Length > 60 ? result[..60] : result;
+        return result.Length == 0 ? "profile" : result;
     }
 
     public async Task<IReadOnlyList<ProfileItem>> ListAsync(CancellationToken ct = default)
@@ -220,10 +175,7 @@ public sealed class ProfileService : IProfileService
         if (!LooksLikeClashConfig(content))
             throw new InvalidOperationException("下载内容不是有效的 Clash 配置（可能是错误页或需要代理访问）。");
 
-        if (!TryValidate(content, out var parseError))
-            throw new InvalidOperationException($"订阅内容无法解析:{parseError}");
-
-        var fileName = $"{SafeFileName(displayName)}-{DateTimeOffset.Now.ToUnixTimeMilliseconds()}.yaml";
+        var fileName = $"{SafeFileName(displayName)}-{DateTimeOffset.Now.ToUnixTimeSeconds()}.yaml";
         var filePath = Path.Combine(ProfilesDirectory, fileName);
         await File.WriteAllTextAsync(filePath, content, ct).ConfigureAwait(false);
 
@@ -253,40 +205,27 @@ public sealed class ProfileService : IProfileService
             linked.CancelAfter(timeout);
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            try { request.Headers.UserAgent.ParseAdd(ua); }
-            catch (FormatException) { request.Headers.UserAgent.ParseAdd(DefaultUserAgent); }
-            var slot = RentClient();
-            try
+            request.Headers.UserAgent.ParseAdd(ua);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token).ConfigureAwait(false);
+
+            string? userInfo = null;
+            if (response.Headers.TryGetValues("subscription-userinfo", out var values))
+                userInfo = string.Join("; ", values);
+
+            string? name = null;
+            if (response.Headers.TryGetValues("profile-title", out var titleValues))
             {
-                using var response = await slot.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token).ConfigureAwait(false);
-
-                string? userInfo = null;
-                if (response.Headers.TryGetValues("subscription-userinfo", out var values))
-                    userInfo = string.Join("; ", values);
-
-                string? name = null;
-                if (response.Headers.TryGetValues("profile-title", out var titleValues))
-                {
-                    var raw = string.Join("", titleValues).Trim();
-                    name = DecodeProfileTitle(raw);
-                }
-
-                if (string.IsNullOrWhiteSpace(name)
-                    && response.Content.Headers.TryGetValues("Content-Disposition", out var cdValues))
-                {
-                    name = ParseFileName(string.Join(";", cdValues));
-                }
-
-                return new SubscriptionMeta(name, userInfo);
+                var raw = string.Join("", titleValues).Trim();
+                name = DecodeProfileTitle(raw);
             }
-            finally
+
+            if (string.IsNullOrWhiteSpace(name)
+                && response.Content.Headers.TryGetValues("Content-Disposition", out var cdValues))
             {
-                slot.Exit();
+                name = ParseFileName(string.Join(";", cdValues));
             }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
+
+            return new SubscriptionMeta(name, userInfo);
         }
         catch
         {
@@ -339,10 +278,7 @@ public sealed class ProfileService : IProfileService
             : name!.Trim();
         var content = await File.ReadAllTextAsync(sourcePath, ct).ConfigureAwait(false);
 
-        if (!TryValidate(content, out var parseError))
-            throw new InvalidOperationException($"配置文件无法解析:{parseError}");
-
-        var fileName = $"{SafeFileName(displayName)}-{DateTimeOffset.Now.ToUnixTimeMilliseconds()}.yaml";
+        var fileName = $"{SafeFileName(displayName)}-{DateTimeOffset.Now.ToUnixTimeSeconds()}.yaml";
         var filePath = Path.Combine(ProfilesDirectory, fileName);
         await File.WriteAllTextAsync(filePath, content, ct).ConfigureAwait(false);
 
@@ -357,7 +293,7 @@ public sealed class ProfileService : IProfileService
     public async Task<ProfileItem> CreateManualAsync(string name, string content, CancellationToken ct = default)
     {
         var displayName = string.IsNullOrWhiteSpace(name) ? "手动配置" : name.Trim();
-        var fileName = $"{SafeFileName(displayName)}-{DateTimeOffset.Now.ToUnixTimeMilliseconds()}.yaml";
+        var fileName = $"{SafeFileName(displayName)}-{DateTimeOffset.Now.ToUnixTimeSeconds()}.yaml";
         var filePath = Path.Combine(ProfilesDirectory, fileName);
         await File.WriteAllTextAsync(filePath, content, ct).ConfigureAwait(false);
 
@@ -380,7 +316,6 @@ public sealed class ProfileService : IProfileService
             var content = await FetchContentAsync(item.Source, ct).ConfigureAwait(false);
             // 校验内容确为订阅配置：否则错误页/HTML 会覆盖掉可用配置。
             if (!LooksLikeClashConfig(content)) return false;
-            if (!TryValidate(content, out _)) return false;
             await File.WriteAllTextAsync(item.FilePath, content, ct).ConfigureAwait(false);
             await _repo.UpdateContentAsync(id, meta.UserInfo).ConfigureAwait(false);
             return true;

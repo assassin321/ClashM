@@ -40,7 +40,7 @@ public sealed class ClashMHost : IDisposable
         Database = new ClashMDatabase(Path.Combine(_root, "clashm.db"));
         Settings = new SettingsService(Database);
         Process = new MihomoProcessManager();
-        SystemProxy = new SystemProxyService(Settings);
+        SystemProxy = new SystemProxyService();
         Startup = new StartupService();
         Traffic = new TrafficRepository(Database);
 
@@ -65,7 +65,6 @@ public sealed class ClashMHost : IDisposable
             ElevatedHostPath: Path.Combine(AppContext.BaseDirectory, "ClashM.Elevated.exe"));
 
         Core = new CoreManager(Process, Settings, Elevated, SystemProxy, paths);
-        Core.RestorePacProxy = port => Pac.Start(port) && Pac.PacUrl is { } url && SystemProxy.EnablePac(url);
         _recorder = new TrafficRecorder(Traffic);
         Core.TrafficUpdated += (_, snap) => _recorder.Record(snap);
         Core.ConnectionsUpdated += (_, snap) => _recorder.RecordConnections(snap);
@@ -80,8 +79,7 @@ public sealed class ClashMHost : IDisposable
         try
         {
             var bundle = Path.Combine(AppContext.BaseDirectory, "bundled");
-            if (Directory.Exists(bundle))
-                await Task.Run(() => KernelUpdate.ProvisionFromBundle(bundle)).ConfigureAwait(false);
+            if (Directory.Exists(bundle)) KernelUpdate.ProvisionFromBundle(bundle);
         }
         catch
         {
@@ -96,6 +94,22 @@ public sealed class ClashMHost : IDisposable
         Ssid.Start();
     }
 
+    /// <summary>判断某订阅是否已到自动刷新时间（开关 + 间隔 + UpdatedAt 三重判断）。</summary>
+    private async Task<bool> IsRefreshDueAsync(string profileId)
+    {
+        var enabled = await Settings.GetBoolAsync($"profile.autoUpdate.{profileId}", true).ConfigureAwait(false);
+        if (!enabled) return false;
+
+        var interval = await Settings.GetIntAsync($"profile.refreshInterval.{profileId}", 1440).ConfigureAwait(false);
+        if (interval <= 0) return false;
+
+        var items = await Profiles.ListAsync().ConfigureAwait(false);
+        var item = items.FirstOrDefault(i => i.Id == profileId);
+        if (item is null || !DateTimeOffset.TryParse(item.UpdatedAt, out var last)) return false;
+
+        return (DateTimeOffset.Now - last).TotalMinutes >= interval;
+    }
+    
     private void CheckAndRefreshDueProfiles(object? state)
     {
         _ = Task.Run(async () =>
@@ -108,14 +122,7 @@ public sealed class ClashMHost : IDisposable
 
                 foreach (var item in items.Where(i => i.Kind == "url"))
                 {
-                    var enabled = await Settings.GetBoolAsync($"profile.autoUpdate.{item.Id}", true).ConfigureAwait(false);
-                    if (!enabled) continue;
-
-                    var interval = await Settings.GetIntAsync($"profile.refreshInterval.{item.Id}", 1440).ConfigureAwait(false);
-                    if (interval <= 0) continue;
-
-                    if (!DateTimeOffset.TryParse(item.UpdatedAt, out var last)) continue;
-                    if ((DateTimeOffset.Now - last).TotalMinutes < interval) continue;
+                    if (!await IsRefreshDueAsync(item.Id).ConfigureAwait(false)) continue;
 
                     if (await Profiles.RefreshAsync(item.Id).ConfigureAwait(false) && item.Id == activeId)
                         activeRefreshed = true;
@@ -132,7 +139,7 @@ public sealed class ClashMHost : IDisposable
     }
 
     /// <summary>把订阅/配置应用过程中的关键失败写进数据目录下的 core.log，便于排查「更新了却没变化」。</summary>
-    internal static void CoreLog(string message)
+    private static void CoreLog(string message)
     {
         try
         {
@@ -152,14 +159,11 @@ public sealed class ClashMHost : IDisposable
     public async Task<string> GenerateRuntimeYamlAsync(RuntimeYamlOptions options, CancellationToken ct = default)
     {
         var active = await Profiles.GetActiveAsync(ct).ConfigureAwait(false);
-        var documents = await Overrides.ResolveActiveDocumentsAsync(active?.Id, ct).ConfigureAwait(false);
+        var baseYaml = active is null
+            ? MihomoConfigBuilder.BuildFallbackYaml(options)
+            : await Profiles.GenerateRuntimeConfigAsync(active.Id, options, ct).ConfigureAwait(false);
 
-        var content = active is null
-            ? null
-            : await Profiles.ReadContentAsync(active.Id, ct).ConfigureAwait(false);
-        var root = string.IsNullOrWhiteSpace(content)
-            ? MihomoConfigBuilder.BuildFallbackNode(options)
-            : MihomoConfigBuilder.BuildRuntimeYamlNode(content!, options);
+        var documents = await Overrides.ResolveActiveDocumentsAsync(active?.Id, ct).ConfigureAwait(false);
 
         // 无论有没有覆写，输出都必须走 "Apply" 这条规范化路径。
         //
@@ -169,7 +173,7 @@ public sealed class ClashMHost : IDisposable
         // 结果是内核既不报错也没有任何代理（0.8.1 之前正是靠这条触发过一长串
         // 「配置重载失败 400」）。Apply 即使传入空集合也会剥掉结束标记，
         // 所以统一走它。
-        return YamlOverrideMerger.Apply(root, documents);
+        return YamlOverrideMerger.Apply(baseYaml, documents);
     }
 
     /// <summary>
@@ -205,17 +209,8 @@ public sealed class ClashMHost : IDisposable
     {
         var path = Core.Paths.RuntimeConfigPath;
         var temp = path + ".tmp";
-        try
-        {
-            await File.WriteAllTextAsync(temp, yaml, ct).ConfigureAwait(false);
-            File.Move(temp, path, overwrite: true);
-        }
-        catch
-        {
-            // 失败时清掉半截临时文件,避免数据目录堆积。
-            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
-            throw;
-        }
+        await File.WriteAllTextAsync(temp, yaml, ct).ConfigureAwait(false);
+        File.Move(temp, path, overwrite: true);
     }
 
     public async Task<bool> ApplyActiveProfileAsync(CancellationToken ct = default)
@@ -311,7 +306,6 @@ public sealed class ClashMHost : IDisposable
         Pac.Dispose();
         Core.Dispose();
         _recorder.Dispose();
-        _applyGate.Dispose();
     }
 
     /// <summary>

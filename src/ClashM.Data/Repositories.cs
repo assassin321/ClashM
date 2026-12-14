@@ -1,5 +1,3 @@
-using Microsoft.Data.Sqlite;
-
 namespace ClashM.Data;
 
 public sealed record SettingsRepository(ClashMDatabase Database)
@@ -13,20 +11,6 @@ public sealed record SettingsRepository(ClashMDatabase Database)
             cmd.Parameters.AddWithValue("$key", key);
             var result = await cmd.ExecuteScalarAsync();
             return result as string;
-        }).ConfigureAwait(false);
-    }
-
-    public async Task<Dictionary<string, string>> LoadAllAsync()
-    {
-        return await Database.ExecuteReadAsync(async conn =>
-        {
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT key, value FROM app_settings;";
-            var map = new Dictionary<string, string>(StringComparer.Ordinal);
-            await using var reader = await cmd.ExecuteReaderAsync();
-            while (await reader.ReadAsync())
-                map[reader.GetString(0)] = reader.GetString(1);
-            return map;
         }).ConfigureAwait(false);
     }
 
@@ -69,7 +53,7 @@ public sealed record ProfileRecord(
     string FilePath,
     string? SubscriptionUserInfo,
     bool IsActive,
-    long SortOrder,
+    int SortOrder,
     string CreatedAt,
     string UpdatedAt);
 
@@ -97,7 +81,7 @@ public sealed record ProfileRepository(ClashMDatabase Database)
                     reader.GetString(4),
                     reader.IsDBNull(5) ? null : reader.GetString(5),
                     reader.GetInt64(6) != 0,
-                    reader.GetInt64(7),
+                    reader.GetInt32(7),
                     reader.GetString(8),
                     reader.GetString(9)));
             }
@@ -125,7 +109,7 @@ public sealed record ProfileRepository(ClashMDatabase Database)
             cmd.Parameters.AddWithValue("$kind", kind);
             cmd.Parameters.AddWithValue("$source", (object?)source ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$filePath", filePath);
-            cmd.Parameters.AddWithValue("$sort", DateTimeOffset.Now.ToUnixTimeSeconds());
+            cmd.Parameters.AddWithValue("$sort", (int)DateTimeOffset.Now.ToUnixTimeSeconds());
             cmd.Parameters.AddWithValue("$ts", DateTimeOffset.Now.ToString("O"));
             var result = await cmd.ExecuteScalarAsync();
             return Convert.ToInt64(result);
@@ -181,16 +165,10 @@ public sealed record ProfileRepository(ClashMDatabase Database)
     {
         await Database.ExecuteWriteAsync(async conn =>
         {
-            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync().ConfigureAwait(false);
             await using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                DELETE FROM profile_override WHERE profile_id = $id;
-                DELETE FROM profile WHERE id = $id;
-                """;
+            cmd.CommandText = "DELETE FROM profile WHERE id = $id;";
             cmd.Parameters.AddWithValue("$id", id);
-            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
-            await tx.CommitAsync().ConfigureAwait(false);
+            await cmd.ExecuteNonQueryAsync();
             return 0;
         }).ConfigureAwait(false);
     }
@@ -203,7 +181,7 @@ public sealed record OverrideRecord(
     string? Source,
     string FilePath,
     bool IsGlobal,
-    long SortOrder,
+    int SortOrder,
     string CreatedAt,
     string UpdatedAt);
 
@@ -230,7 +208,7 @@ public sealed record OverrideRepository(ClashMDatabase Database)
                     reader.IsDBNull(3) ? null : reader.GetString(3),
                     reader.GetString(4),
                     reader.GetInt64(5) != 0,
-                    reader.GetInt64(6),
+                    reader.GetInt32(6),
                     reader.GetString(7),
                     reader.GetString(8)));
             }
@@ -253,7 +231,7 @@ public sealed record OverrideRepository(ClashMDatabase Database)
             cmd.Parameters.AddWithValue("$source", (object?)source ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$filePath", filePath);
             cmd.Parameters.AddWithValue("$global", isGlobal ? 1 : 0);
-            cmd.Parameters.AddWithValue("$sort", DateTimeOffset.Now.ToUnixTimeSeconds());
+            cmd.Parameters.AddWithValue("$sort", (int)DateTimeOffset.Now.ToUnixTimeSeconds());
             cmd.Parameters.AddWithValue("$ts", DateTimeOffset.Now.ToString("O"));
             var result = await cmd.ExecuteScalarAsync();
             return Convert.ToInt64(result);
@@ -305,16 +283,13 @@ public sealed record OverrideRepository(ClashMDatabase Database)
     {
         await Database.ExecuteWriteAsync(async conn =>
         {
-            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync().ConfigureAwait(false);
             await using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
             cmd.CommandText = """
                 DELETE FROM override_file WHERE id = $id;
                 DELETE FROM profile_override WHERE override_id = $id;
                 """;
             cmd.Parameters.AddWithValue("$id", id);
             await cmd.ExecuteNonQueryAsync();
-            await tx.CommitAsync().ConfigureAwait(false);
             return 0;
         }).ConfigureAwait(false);
     }
@@ -338,54 +313,21 @@ public sealed record OverrideRepository(ClashMDatabase Database)
         }).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyDictionary<long, IReadOnlyList<long>>> GetAllProfileOverridesAsync()
-    {
-        return await Database.ExecuteReadAsync(async conn =>
-        {
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                SELECT profile_id, override_id FROM profile_override
-                ORDER BY profile_id ASC, sort_order ASC, override_id ASC;
-                """;
-            var map = new Dictionary<long, List<long>>();
-            await using var reader = await cmd.ExecuteReaderAsync();
-            while (await reader.ReadAsync())
-            {
-                var pid = reader.GetInt64(0);
-                var oid = reader.GetInt64(1);
-                if (!map.TryGetValue(pid, out var list))
-                {
-                    list = new List<long>();
-                    map[pid] = list;
-                }
-                list.Add(oid);
-            }
-
-            var result = new Dictionary<long, IReadOnlyList<long>>(map.Count);
-            foreach (var kv in map) result[kv.Key] = kv.Value;
-            return (IReadOnlyDictionary<long, IReadOnlyList<long>>)result;
-        }).ConfigureAwait(false);
-    }
-
     /// <summary>整体替换某个订阅的覆写挂载列表（顺序即合并顺序）。</summary>
     public async Task SetProfileOverridesAsync(long profileId, IReadOnlyList<long> overrideIds)
     {
         await Database.ExecuteWriteAsync(async conn =>
         {
-            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync().ConfigureAwait(false);
-
             await using (var del = conn.CreateCommand())
             {
-                del.Transaction = tx;
                 del.CommandText = "DELETE FROM profile_override WHERE profile_id = $pid;";
                 del.Parameters.AddWithValue("$pid", profileId);
-                await del.ExecuteNonQueryAsync().ConfigureAwait(false);
+                await del.ExecuteNonQueryAsync();
             }
 
             for (var i = 0; i < overrideIds.Count; i++)
             {
                 await using var ins = conn.CreateCommand();
-                ins.Transaction = tx;
                 ins.CommandText = """
                     INSERT OR REPLACE INTO profile_override (profile_id, override_id, sort_order)
                     VALUES ($pid, $oid, $sort);
@@ -393,10 +335,8 @@ public sealed record OverrideRepository(ClashMDatabase Database)
                 ins.Parameters.AddWithValue("$pid", profileId);
                 ins.Parameters.AddWithValue("$oid", overrideIds[i]);
                 ins.Parameters.AddWithValue("$sort", i);
-                await ins.ExecuteNonQueryAsync().ConfigureAwait(false);
+                await ins.ExecuteNonQueryAsync();
             }
-
-            await tx.CommitAsync().ConfigureAwait(false);
             return 0;
         }).ConfigureAwait(false);
     }
@@ -412,12 +352,7 @@ public sealed record TrafficRepository(ClashMDatabase Database)
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 INSERT INTO traffic_minute (bucket, up, down, memory, connections)
-                VALUES ($bucket, $up, $down, $memory, $conns)
-                ON CONFLICT(bucket) DO UPDATE SET
-                    up = excluded.up,
-                    down = excluded.down,
-                    memory = excluded.memory,
-                    connections = excluded.connections;
+                VALUES ($bucket, $up, $down, $memory, $conns);
                 """;
             cmd.Parameters.AddWithValue("$bucket", bucket);
             cmd.Parameters.AddWithValue("$up", up);

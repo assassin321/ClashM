@@ -70,8 +70,7 @@
                             VerticalContentAlignment="Center"
                             Click="UpdatePill_Click"
                             ToolTipService.ToolTip="发现新版本，点击更新">
-                        <Grid x:Name="UpdatePillSurface"
-                              Height="22" CornerRadius="11"
+                        <Grid Height="22" CornerRadius="11"
                               Padding="9,0"
                               HorizontalAlignment="Left"
                               VerticalAlignment="Center"
@@ -81,13 +80,12 @@
                                 <!-- 前景色写死白色：胶囊底色恒为 AccentFillColorDefaultBrush，
                                      TextOnAccentFillColorPrimaryBrush 在部分主题组合下会解析成黑色，
                                      深色底 + 黑字完全看不清。白字在浅/深两种 accent 上都可读。 -->
-                                <Ellipse x:Name="UpdatePillDot"
-                                         Width="6" Height="6" VerticalAlignment="Center"
-                                         Fill="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                                <Ellipse Width="6" Height="6" VerticalAlignment="Center"
+                                         Fill="White" />
                                 <TextBlock x:Name="UpdatePillText"
                                            VerticalAlignment="Center"
                                            FontSize="11"
-                                           Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"
+                                           Foreground="White"
                                            Text="可更新" />
                             </StackPanel>
                         </Grid>

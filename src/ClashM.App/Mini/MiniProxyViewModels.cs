@@ -12,9 +12,6 @@ public sealed partial class MiniProxyNodeViewModel : ObservableObject
     [ObservableProperty]
     public partial int? Delay { get; set; }
 
-    [ObservableProperty]
-    public partial bool IsSelected { get; set; }
-
     public string DelayText => Delay switch
     {
         null or < 0 => "",
@@ -53,14 +50,6 @@ public sealed partial class MiniProxyGroupViewModel : ObservableObject
 
     [ObservableProperty]
     public partial bool IsTesting { get; set; }
-
-    public string NodeCountText => $"{Nodes.Count} 个节点";
-
-    partial void OnSelectedChanged(MiniProxyNodeViewModel? oldValue, MiniProxyNodeViewModel? newValue)
-    {
-        if (oldValue is not null) oldValue.IsSelected = false;
-        if (newValue is not null) newValue.IsSelected = true;
-    }
 
     private int _selectionSyncDepth;
 
@@ -114,7 +103,6 @@ public sealed partial class MiniProxyGroupViewModel : ObservableObject
         {
             Nodes.Clear();
             foreach (var name in names) Nodes.Add(new MiniProxyNodeViewModel(name));
-            OnPropertyChanged(nameof(NodeCountText));
         }
 
         foreach (var node in Nodes)

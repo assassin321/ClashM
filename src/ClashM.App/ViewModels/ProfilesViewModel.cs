@@ -197,14 +197,14 @@ public sealed partial class ProfilesViewModel : ObservableObject
             var overrideNames = overrides.ToDictionary(o => o.Id, o => o.Name);
 
             // 每个订阅各自取挂载列表，用于卡片上展示"覆写 N 项"。
-            var allMounts = await _host.Overrides.GetAllProfileOverridesAsync();
             var mounts = new Dictionary<long, IReadOnlyList<string>>();
             foreach (var item in list)
             {
-                var names = allMounts.TryGetValue(item.Id, out var ids)
-                    ? ids.Where(overrideNames.ContainsKey).Select(id => overrideNames[id]).ToList()
-                    : new List<string>();
-                mounts[item.Id] = names;
+                var ids = await _host.Overrides.GetProfileOverridesAsync(item.Id);
+                mounts[item.Id] = ids
+                    .Where(overrideNames.ContainsKey)
+                    .Select(id => overrideNames[id])
+                    .ToList();
             }
 
             _dispatcher.TryEnqueue(() =>
@@ -380,8 +380,8 @@ public sealed partial class ProfilesViewModel : ObservableObject
         if (row is null) return;
         try
         {
-            await _host.Settings.SetAsync($"profile.autoUpdate.{row.Id}", "");
-            await _host.Settings.SetAsync($"profile.refreshInterval.{row.Id}", "");
+            await _host.Settings.SetAsync($"profile.autoUpdate.{row.Id}", false);
+            await _host.Settings.SetAsync($"profile.refreshInterval.{row.Id}", 0);
             await _host.Profiles.DeleteAsync(row.Id);
             StatusText = $"已删除 {row.Name}";
             await LoadAsync();

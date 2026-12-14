@@ -89,22 +89,12 @@ public sealed partial class ConnectionRowViewModel : ObservableObject
     public partial string DownRate { get; set; }
 
     /// <summary>进程大图标，用于列表左侧显示。</summary>
-    [ObservableProperty]
-    public partial Microsoft.UI.Xaml.Media.ImageSource? Icon { get; set; }
-
-    partial void OnIconChanged(Microsoft.UI.Xaml.Media.ImageSource? value) => OnPropertyChanged(nameof(HasIcon));
+    public Microsoft.UI.Xaml.Media.ImageSource? Icon { get; }
 
     // 排序用的原始数值（非绑定，仅排序时读取）。
     public long UploadBytes { get; private set; }
     public long DownloadBytes { get; private set; }
     public double DurationSeconds { get; private set; }
-
-    /// <summary>实时速率（字节/秒），仅用于「按速度」排序。</summary>
-    public long UpRateBytes { get; private set; }
-    public long DownRateBytes { get; private set; }
-
-    /// <summary>上下行速率之和，作为「按速度」的排序键。</summary>
-    public long SpeedBytes => UpRateBytes + DownRateBytes;
 
     public ConnectionRowViewModel(ConnectionItem item)
     {
@@ -148,17 +138,9 @@ public sealed partial class ConnectionRowViewModel : ObservableObject
 
     public void SetRate(long upBytes, long downBytes)
     {
-        UpRateBytes = upBytes;
-        DownRateBytes = downBytes;
         UpRate = upBytes > 0 ? $"↑ {Format.Rate(upBytes)}" : "";
         DownRate = downBytes > 0 ? $"↓ {Format.Rate(downBytes)}" : "";
-        OnPropertyChanged(nameof(UpRateText));
-        OnPropertyChanged(nameof(DownRateText));
     }
-
-    /// <summary>表格视图的速率列：只显示数值，箭头由表头说明，避免与卡片视图重复占宽。</summary>
-    public string UpRateText => UpRateBytes > 0 ? Format.Rate(UpRateBytes) : "";
-    public string DownRateText => DownRateBytes > 0 ? Format.Rate(DownRateBytes) : "";
 }
 
 public sealed partial class ConnectionsViewModel : ObservableObject
@@ -198,36 +180,20 @@ public sealed partial class ConnectionsViewModel : ObservableObject
     {
         new("process", "进程", true),
         new("host", "主机", true),
-        new("network", "网络", true),
-        new("rule", "规则", true),
+        new("network", "网络", false),
+        new("rule", "规则", false),
         new("upload", "上传", true),
         new("download", "下载", true),
-        new("upRate", "上行速率", true),
-        new("downRate", "下行速率", true),
         new("duration", "时长", true),
     };
 
     public string ViewGlyph => IsTableView ? "\uE8A1" : "\uE8B5";
     public string ViewText => IsTableView ? "表格" : "卡片";
 
-    /// <summary>卡片/表格分段控件的选中索引：0=卡片，1=表格。</summary>
-    public int ViewIndex
-    {
-        get => IsTableView ? 1 : 0;
-        set
-        {
-            var table = value == 1;
-            if (IsTableView == table) return;
-            IsTableView = table;
-            OnPropertyChanged();
-        }
-    }
-
     partial void OnIsTableViewChanged(bool value)
     {
         OnPropertyChanged(nameof(ViewGlyph));
         OnPropertyChanged(nameof(ViewText));
-        OnPropertyChanged(nameof(ViewIndex));
     }
 
     /// <summary>排行视图开关：true 时顶部显示流量排行，列表联动过滤。</summary>
@@ -293,7 +259,6 @@ public sealed partial class ConnectionsViewModel : ObservableObject
         if (_latest is null)
         {
             Rankings.Clear();
-            _rankingSource = null;
             return;
         }
 
@@ -327,7 +292,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject
         var target = new List<RankingRowViewModel>(ordered.Count);
         foreach (var (key, acc) in ordered)
         {
-            var selected = string.Equals(SelectedRanking?.Name, key, StringComparison.OrdinalIgnoreCase);
+            var selected = ReferenceEquals(SelectedRanking?.Name, key);
             if (existing.TryGetValue(key, out var row))
                 row.Update(Format.Bytes(acc.Up), Format.Bytes(acc.Down), acc.Count, selected);
             else
@@ -348,9 +313,6 @@ public sealed partial class ConnectionsViewModel : ObservableObject
             if (at >= 0) Rankings.Move(at, i);
             else Rankings.Insert(i, row);
         }
-
-        _rankingSource = _latest;
-        _rankingDimension = RankingDimension;
     }
 
     private void ClearDrilldown()
@@ -381,19 +343,6 @@ public sealed partial class ConnectionsViewModel : ObservableObject
     public string RealtimeText => IsPaused ? "已暂停" : "实时";
     public string RealtimeGlyph => IsPaused ? "\uE768" : "\uE769";
 
-    /// <summary>实时/暂停分段控件的选中索引：0=实时，1=暂停。</summary>
-    public int RealtimeIndex
-    {
-        get => IsPaused ? 1 : 0;
-        set
-        {
-            var paused = value == 1;
-            if (IsPaused == paused) return;
-            IsPaused = paused;
-            OnPropertyChanged();
-        }
-    }
-
     public string SortGlyph => SortDescending ? "\uE74B" : "\uE74A";
 
     /// <summary>表格表头排序指示：当前排序列显示升降箭头，其余为空。</summary>
@@ -414,24 +363,12 @@ public sealed partial class ConnectionsViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(RealtimeText));
         OnPropertyChanged(nameof(RealtimeGlyph));
-        OnPropertyChanged(nameof(RealtimeIndex));
         if (!value) RenderNow();
     }
 
     private ConnectionsSnapshot? _latest;
-    private Dictionary<string, (long Up, long Down, DateTimeOffset At)> _previous = new(StringComparer.Ordinal);
-    private Dictionary<string, (long Up, long Down, DateTimeOffset At)> _nextBuffer = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (long Up, long Down, DateTimeOffset At)> _previous = new();
     private readonly Dictionary<string, ConnectionRowViewModel> _rowCache = new();
-    private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
-    private readonly List<string> _staleScratch = new();
-    private readonly List<ConnectionRowViewModel> _rows = new();
-    private readonly List<ConnectionRowViewModel> _sortedRows = new();
-    private readonly List<ConnectionRowViewModel> _prevInput = new();
-    private string _lastSortBy = "";
-    private bool _lastSortDescending;
-    private bool _hasSorted;
-    private ConnectionsSnapshot? _rankingSource;
-    private string _rankingDimension = "";
     private DateTimeOffset _lastRender = DateTimeOffset.MinValue;
     private readonly EventHandler<ConnectionsSnapshot> _onConnectionsUpdated;
 
@@ -481,54 +418,57 @@ public sealed partial class ConnectionsViewModel : ObservableObject
     {
         var keyword = Filter?.Trim() ?? "";
         var drilldown = SelectedRanking?.Name;
-        var hasKeyword = keyword.Length > 0;
 
         // 行对象按连接 Id 复用：只对新增行建对象、对消失行回收，其余原地刷新。
         // 避免每秒整表重建导致 ListView 重新实例化容器与滚动跳顶。
-        var next = _nextBuffer;
-        var rows = _rows;
-        var seen = _seen;
-        next.Clear();
-        rows.Clear();
-        seen.Clear();
+        var next = new Dictionary<string, (long Up, long Down, DateTimeOffset At)>(snapshot.Connections.Count);
+        var rows = new List<ConnectionRowViewModel>(snapshot.Connections.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var c in snapshot.Connections)
         {
-            if (hasKeyword && !MatchesKeyword(c, keyword)) continue;
-            if (drilldown is not null && !MatchesRanking(c, drilldown)) continue;
+            var matches = (keyword.Length == 0
+                || (c.Metadata.Host?.Contains(keyword, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (c.Metadata.Process?.Contains(keyword, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (c.Metadata.DestinationIP?.Contains(keyword, StringComparison.OrdinalIgnoreCase) ?? false))
+                && (drilldown is null || MatchesRanking(c, drilldown));
+            if (!matches) continue;
 
-            AddRow(c, now, rows, seen, next);
+            if (!_rowCache.TryGetValue(c.Id, out var row))
+            {
+                row = new ConnectionRowViewModel(c);
+                _rowCache[c.Id] = row;
+            }
+            else
+            {
+                row.Update(c, now);
+            }
+
+            if (_previous.TryGetValue(c.Id, out var prev))
+            {
+                var seconds = Math.Max(0.001, (now - prev.At).TotalSeconds);
+                var upRate = (long)Math.Max(0, (c.Upload - prev.Up) / seconds);
+                var downRate = (long)Math.Max(0, (c.Download - prev.Down) / seconds);
+                row.SetRate(upRate, downRate);
+            }
+
+            next[c.Id] = (c.Upload, c.Download, now);
+            seen.Add(c.Id);
+            rows.Add(row);
         }
 
         // 回收已消失连接的缓存行，避免无界增长。
         if (_rowCache.Count > seen.Count)
         {
-            _staleScratch.Clear();
-            foreach (var k in _rowCache.Keys)
-                if (!seen.Contains(k)) _staleScratch.Add(k);
-            foreach (var k in _staleScratch) _rowCache.Remove(k);
+            var stale = _rowCache.Keys.Where(k => !seen.Contains(k)).ToList();
+            foreach (var k in stale) _rowCache.Remove(k);
         }
 
-        (_previous, _nextBuffer) = (_nextBuffer, _previous);
+        _previous.Clear();
+        foreach (var kv in next) _previous[kv.Key] = kv.Value;
 
-        var sortChanged = SortDescending != _lastSortDescending
-            || !string.Equals(SortBy, _lastSortBy, StringComparison.Ordinal);
-        var valueSort = string.Equals(SortBy, "upload", StringComparison.Ordinal)
-            || string.Equals(SortBy, "download", StringComparison.Ordinal)
-            || string.Equals(SortBy, "speed", StringComparison.Ordinal);
-        var membersChanged = !SameSequence(rows, _prevInput);
-
-        if (!_hasSorted || sortChanged || membersChanged || valueSort)
-        {
-            SortRowsInto(rows, _sortedRows);
-            _lastSortBy = SortBy;
-            _lastSortDescending = SortDescending;
-            _hasSorted = true;
-            _prevInput.Clear();
-            _prevInput.AddRange(rows);
-        }
-
-        SyncItems(_sortedRows);
+        rows = SortRows(rows);
+        SyncItems(rows);
 
         Count = snapshot.Connections.Count;
         FilteredCount = rows.Count;
@@ -539,10 +479,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject
         OnPropertyChanged(nameof(TotalText));
         OnPropertyChanged(nameof(MemoryText));
 
-        if (IsRankingView
-            && (!ReferenceEquals(_rankingSource, _latest)
-                || !string.Equals(_rankingDimension, RankingDimension, StringComparison.Ordinal)))
-            RebuildRankings();
+        if (IsRankingView) RebuildRankings();
     }
 
     /// <summary>按目标顺序对 Items 做最小改动（复用实例），保持滚动位置与容器。</summary>
@@ -611,7 +548,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject
         return string.Equals(actual, key, StringComparison.OrdinalIgnoreCase);
     }
 
-    private void SortRowsInto(List<ConnectionRowViewModel> rows, List<ConnectionRowViewModel> destination)
+    private List<ConnectionRowViewModel> SortRows(List<ConnectionRowViewModel> rows)
     {
         IOrderedEnumerable<ConnectionRowViewModel> ordered = SortBy switch
         {
@@ -621,9 +558,6 @@ public sealed partial class ConnectionsViewModel : ObservableObject
             "download" => SortDescending
                 ? rows.OrderByDescending(r => r.DownloadBytes)
                 : rows.OrderBy(r => r.DownloadBytes),
-            "speed" => SortDescending
-                ? rows.OrderByDescending(r => r.SpeedBytes)
-                : rows.OrderBy(r => r.SpeedBytes),
             "process" => SortDescending
                 ? rows.OrderByDescending(r => r.Process, StringComparer.OrdinalIgnoreCase)
                 : rows.OrderBy(r => r.Process, StringComparer.OrdinalIgnoreCase),
@@ -634,58 +568,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject
                 ? rows.OrderByDescending(r => r.DurationSeconds)
                 : rows.OrderBy(r => r.DurationSeconds),
         };
-        destination.Clear();
-        foreach (var r in ordered.ThenBy(r => r.Host, StringComparer.OrdinalIgnoreCase))
-            destination.Add(r);
-    }
-
-    private static bool MatchesKeyword(ConnectionItem c, string keyword)
-        => (c.Metadata.Host?.Contains(keyword, StringComparison.OrdinalIgnoreCase) ?? false)
-        || (c.Metadata.Process?.Contains(keyword, StringComparison.OrdinalIgnoreCase) ?? false)
-        || (c.Metadata.DestinationIP?.Contains(keyword, StringComparison.OrdinalIgnoreCase) ?? false);
-
-    private static bool SameSequence(List<ConnectionRowViewModel> a, List<ConnectionRowViewModel> b)
-    {
-        if (a.Count != b.Count) return false;
-        for (var i = 0; i < a.Count; i++)
-            if (!ReferenceEquals(a[i], b[i])) return false;
-        return true;
-    }
-
-    private void AddRow(
-        ConnectionItem c,
-        DateTimeOffset now,
-        List<ConnectionRowViewModel> rows,
-        HashSet<string> seen,
-        Dictionary<string, (long Up, long Down, DateTimeOffset At)> next)
-    {
-        if (!_rowCache.TryGetValue(c.Id, out var row))
-        {
-            row = new ConnectionRowViewModel(c);
-            _rowCache[c.Id] = row;
-            if (row.Icon is null && !string.IsNullOrWhiteSpace(c.Metadata.ProcessPath))
-            {
-                var target = row;
-                ProcessIconProvider.Resolve(c.Metadata.ProcessPath, _dispatcher,
-                    (_, image) => { if (image is not null) target.Icon = image; });
-            }
-        }
-        else
-        {
-            row.Update(c, now);
-        }
-
-        if (_previous.TryGetValue(c.Id, out var prev))
-        {
-            var seconds = Math.Max(0.001, (now - prev.At).TotalSeconds);
-            var upRate = (long)Math.Max(0, (c.Upload - prev.Up) / seconds);
-            var downRate = (long)Math.Max(0, (c.Download - prev.Down) / seconds);
-            row.SetRate(upRate, downRate);
-        }
-
-        next[c.Id] = (c.Upload, c.Download, now);
-        seen.Add(c.Id);
-        rows.Add(row);
+        return ordered.ThenBy(r => r.Host, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     partial void OnSortByChanged(string value)

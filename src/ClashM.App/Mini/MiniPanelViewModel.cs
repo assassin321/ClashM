@@ -51,9 +51,6 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
     public partial bool IsRunning { get; set; }
 
     [ObservableProperty]
-    public partial bool IsTestingAll { get; set; }
-
-    [ObservableProperty]
     public partial bool HasGroups { get; set; }
 
     /// <summary>当前订阅名称（无则空）。</summary>
@@ -104,36 +101,16 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
         };
 
         _onDelayCached = (_, name) => _dispatcher.TryEnqueue(() => ApplyCachedDelay(name));
-        _onDelayCachedBatch = (_, names) => _dispatcher.TryEnqueue(() => ApplyCachedDelays(names));
 
         _core.TrafficUpdated += _onTraffic;
         _core.StateChanged += _onState;
         AppSignals.ProxiesChanged += _onProxiesChanged;
         DelayCache.Updated += _onDelayCached;
-        DelayCache.UpdatedBatch += _onDelayCachedBatch;
 
         ApplyCoreState(_core.State);
     }
 
     private readonly EventHandler<string> _onDelayCached;
-    private readonly EventHandler<IReadOnlyCollection<string>> _onDelayCachedBatch;
-
-    private void ApplyCachedDelays(IReadOnlyCollection<string> names)
-    {
-        if (names.Count == 0) return;
-        var wanted = new HashSet<string>(names, StringComparer.Ordinal);
-        foreach (var group in Groups)
-        {
-            foreach (var node in group.Nodes)
-            {
-                if (!wanted.Contains(node.Name)) continue;
-                var delay = DelayCache.Get(node.Name);
-                if (delay is not null) node.Delay = delay;
-            }
-        }
-
-        ApplyGroupDelays();
-    }
 
     /// <summary>
     /// 把全局缓存里的新值写进本面板对应行。
@@ -168,7 +145,6 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
         _core.StateChanged -= _onState;
         AppSignals.ProxiesChanged -= _onProxiesChanged;
         DelayCache.Updated -= _onDelayCached;
-        DelayCache.UpdatedBatch -= _onDelayCachedBatch;
         ModeSelector.Dispose();
     }
 
@@ -195,19 +171,9 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
         };
     }
 
-    /// <summary>
-    /// 面板显示后刷新。三类数据（模式与开关、订阅用量、代理组）互不依赖，
-    /// 并发拉取，把「滑入结束到内容就绪」的空窗从三者之和压到最慢那个。
-    /// </summary>
-    public async Task RefreshOnShowAsync()
-    {
-        await Task.WhenAll(
-            RefreshModeAndOptionsAsync(),
-            LoadSubscriptionUsageAsync(),
-            LoadAsync()).ConfigureAwait(false);
-    }
+    public async Task LoadModeAsync() => await ModeSelector.LoadAsync().ConfigureAwait(false);
 
-    private async Task RefreshModeAndOptionsAsync()
+    public async Task RefreshOnShowAsync()
     {
         await ModeSelector.LoadAsync().ConfigureAwait(false);
         await ModeSelector.RefreshSwitchesAsync().ConfigureAwait(false);
@@ -222,6 +188,8 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
                 _core.Paths.RuntimeConfigPath)).ConfigureAwait(false);
         }
         _autoCloseConnection = await _host.Settings.GetBoolAsync("core.autoCloseConnection", true).ConfigureAwait(false);
+        await LoadSubscriptionUsageAsync().ConfigureAwait(false);
+        await LoadAsync().ConfigureAwait(false);
     }
 
     /// <summary>读取当前订阅的流量用量。无 subscription-userinfo 或无用量的订阅不显示。</summary>
@@ -286,15 +254,12 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
 
     private async Task ReloadAsync()
     {
-        if (_disposed) return;
         await Task.Delay(400).ConfigureAwait(false);
-        if (_disposed) return;
         await LoadAsync().ConfigureAwait(false);
     }
 
     public async Task LoadAsync(bool force = false)
     {
-        if (_disposed) return;
         if (_core.Api is null || _core.State != CoreState.Running)
         {
             _groupsLoaded = false;
@@ -316,16 +281,9 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
             var proxies = await _core.Api.GetProxiesAsync().ConfigureAwait(false);
             _proxies = proxies;
 
-            // 还原组顺序要读并解析整份 runtime.yaml：属于文件 IO + YAML 解析，
-            // 放到线程池。原先在 UI 线程的 TryEnqueue 里同步做，
-            // 配置刚重写（缓存失效）时会占住首帧，直接体现为展开卡顿。
-            var declared = await Task.Run(() => MihomoConfigBuilder.ReadProxyGroupOrder(
-                _core.Paths.RuntimeConfigPath)).ConfigureAwait(false);
-
             _dispatcher.TryEnqueue(() =>
             {
-                if (_disposed) return;
-                Rebuild(declared);
+                Rebuild();
                 _groupsLoaded = true;
             });
         }
@@ -334,9 +292,9 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void Rebuild(IReadOnlyList<string> declared)
+    private void Rebuild()
     {
-        if (_disposed) return;
+        var declared = MihomoConfigBuilder.ReadProxyGroupOrder(_core.Paths.RuntimeConfigPath);
         var rank = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var i = 0; i < declared.Count; i++) rank[declared[i]] = i;
 
@@ -480,9 +438,9 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
         }
     }
 
-    public async Task<bool> SelectNodeAsync(MiniProxyGroupViewModel group, MiniProxyNodeViewModel node)
+    public async Task SelectNodeAsync(MiniProxyGroupViewModel group, MiniProxyNodeViewModel node)
     {
-        if (_core.Api is null) return false;
+        if (_core.Api is null) return;
         try
         {
             await _core.Api.SelectProxyAsync(group.Name, node.Name).ConfigureAwait(false);
@@ -523,12 +481,9 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
                     _suppressSelfReload = false;
                 }
             });
-            return true;
         }
-        catch (Exception ex)
+        catch
         {
-            global::ClashM.App.App.WriteLog($"切换节点失败:{ex.Message}");
-            return false;
         }
     }
 
@@ -582,21 +537,6 @@ public sealed partial class MiniPanelViewModel : ObservableObject, IDisposable
         var cap = _delayTestConcurrency;
         if (targetCount <= 20) cap = Math.Min(cap, 10);
         return Math.Max(1, Math.Min(cap, targetCount));
-    }
-
-    public async Task TestAllGroupsAsync()
-    {
-        if (IsTestingAll) return;
-        _dispatcher.TryEnqueue(() => IsTestingAll = true);
-        try
-        {
-            foreach (var group in Groups.ToList())
-                await TestGroupAsync(group).ConfigureAwait(false);
-        }
-        finally
-        {
-            _dispatcher.TryEnqueue(() => IsTestingAll = false);
-        }
     }
 
     public async Task TestGroupAsync(MiniProxyGroupViewModel group)

@@ -36,8 +36,7 @@ public partial class App : Application
         {
             try
             {
-                var dir = (ClashM.Data.ClashMAppData.ResolveDirectoryForIdentity() ?? "")
-                    .TrimEnd('\\', '/').ToLowerInvariant();
+                var dir = (AppContext.BaseDirectory ?? "").TrimEnd('\\', '/').ToLowerInvariant();
                 return dir.Length == 0 ? "root" : dir;
             }
             catch
@@ -130,13 +129,12 @@ public partial class App : Application
     /// 迷你面板则是无标题的置顶小窗，按标题查不到就会悄无声息地什么都不做。
     /// 改成枚举顶层窗口，按「进程名 + 标题」定位。
     /// </summary>
-    private static bool ActivateExistingInstance()
+    private static void ActivateExistingInstance()
     {
         try
         {
             var own = Environment.ProcessId;
             IntPtr fallback = IntPtr.Zero;
-            var found = false;
 
             EnumWindows((hwnd, _) =>
             {
@@ -154,7 +152,6 @@ public partial class App : Application
                         ShowWindow(hwnd, SW_RESTORE);
                         SetForegroundWindow(hwnd);
                         fallback = IntPtr.Zero;
-                        found = true;
                         return false;
                     }
 
@@ -172,38 +169,11 @@ public partial class App : Application
             {
                 ShowWindow(fallback, SW_RESTORE);
                 SetForegroundWindow(fallback);
-                found = true;
             }
-
-            return found;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    /// <summary>跨用户会话时窗口枚举不到,给出明确提示而不是静默退出。</summary>
-    private static void ShowAlreadyRunningNotice()
-    {
-        try
-        {
-            MessageBoxW(IntPtr.Zero,
-                "ClashM 已在另一个用户会话中运行。请切换到该会话使用,或先退出那边的实例。",
-                "ClashM", 0x00000040);
         }
         catch
         {
         }
-    }
-
-    /// <summary>退出时释放常驻服务(内存看门狗、更新协调器),避免定时器在进程收尾后仍触发。</summary>
-    public static void DisposeServices()
-    {
-        try { _memoryWatchdog?.Dispose(); } catch { }
-        _memoryWatchdog = null;
-        try { Updates?.Dispose(); } catch { }
-        Updates = null;
     }
 
     private static string? GetProcessName(uint pid)
@@ -293,14 +263,7 @@ public partial class App : Application
         // 单实例：已有实例在运行时，激活它的窗口后直接退出本进程，避免多开。
         if (!TryAcquireSingleInstance())
         {
-            // 首实例可能仍在初始化(数据库/内核首装要数秒),窗口尚未创建时枚举不到,需重试。
-            var activated = false;
-            for (var attempt = 0; attempt < 15 && !activated; attempt++)
-            {
-                activated = ActivateExistingInstance();
-                if (!activated) await Task.Delay(200);
-            }
-            if (!activated) ShowAlreadyRunningNotice();
+            ActivateExistingInstance();
             Exit();
             return;
         }
@@ -380,7 +343,11 @@ public partial class App : Application
         {
             var main = Main;
             if (main is not null)
-                main.DispatcherQueue.TryEnqueue(main.StartMinimizedToTray);
+                main.DispatcherQueue.TryEnqueue(() =>
+                {
+                    main.MarkSilentStartup();
+                    main.StartMinimizedToTray();
+                });
         }
         else
         {
@@ -450,7 +417,6 @@ public partial class App : Application
                     info.LatestVersion!, info.Notes, info.ReleaseUrl));
             };
             coordinator.AutoInstallStarting += info => Main?.NotifyAutoUpdateStarting(info);
-            coordinator.AutoDownloadReady += (info, notify) => Main?.NotifyUpdateReadyToInstall(info, notify);
             coordinator.AutoInstallFailed += info => Main?.NotifyAutoUpdateFailed(info);
             Updates = coordinator;
             coordinator.Start();
@@ -575,16 +541,14 @@ public partial class App : Application
             try
             {
                 var active = await host.Profiles.GetActiveAsync().ConfigureAwait(false);
-                
-                if (active is { Kind: "url" })
+
+                if (active is { Kind: "url" } && await host.IsRefreshDueAsync(active.Id).ConfigureAwait(false))
                 {
-                    var activeEnabled = await host.Settings.GetBoolAsync($"profile.autoUpdate.{active.Id}", true).ConfigureAwait(false);
-                    if (activeEnabled)
-                        _ = Task.Run(async () =>
-                        {
-                            if (await host.Profiles.RefreshAsync(active.Id).ConfigureAwait(false))
-                                await host.ApplyActiveProfileAsync().ConfigureAwait(false);
-                        });
+                    _ = Task.Run(async () =>
+                    {
+                        if (await host.Profiles.RefreshAsync(active.Id).ConfigureAwait(false))
+                            await host.ApplyActiveProfileAsync().ConfigureAwait(false);
+                    });
                 }
 
                 _ = Task.Run(async () =>
@@ -595,20 +559,15 @@ public partial class App : Application
                         var others = items.Where(i => i.Kind == "url" && i.Id != active?.Id).ToList();
                         for (var i = 0; i < others.Count; i++)
                         {
-                            var enabled = await host.Settings.GetBoolAsync($"profile.autoUpdate.{others[i].Id}", true).ConfigureAwait(false);
-                            if (enabled)
+                            if (await host.IsRefreshDueAsync(others[i].Id).ConfigureAwait(false))
                                 await host.Profiles.RefreshAsync(others[i].Id).ConfigureAwait(false);
                             await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
                         }
                     }
-                    catch
-                    {
-                    }
+                    catch { }
                 });
             }
-            catch
-            {
-            }
+            catch { }
 
             // 先应用当前订阅生成运行时配置，再启动内核。
             await host.ApplyActiveProfileAsync().ConfigureAwait(false);

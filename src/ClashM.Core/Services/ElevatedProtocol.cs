@@ -8,8 +8,7 @@ public sealed record ElevatedRequest(
     string? WorkingDirectory = null,
     string? ConfigPath = null,
     string? BinaryPath = null,
-    string? Secret = null,
-    string? Token = null);
+    string? Secret = null);
 
 public sealed record ElevatedResponse(
     bool Success,

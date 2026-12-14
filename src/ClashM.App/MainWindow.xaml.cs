@@ -65,7 +65,7 @@ public sealed partial class MainWindow : Window
         {
             // 最大化/最小化时不要覆盖已保存的常规尺寸。
             if (AppWindow.Presenter is OverlappedPresenter p
-                && p.State is OverlappedPresenterState.Maximized or OverlappedPresenterState.Minimized)
+                && p.State == OverlappedPresenterState.Maximized)
                 return;
             _sizeSaveTimer?.Stop();
             _sizeSaveTimer?.Start();
@@ -113,14 +113,13 @@ public sealed partial class MainWindow : Window
         HookThemeChange();
 
         AppWindow.Closing += OnAppWindowClosing;
-        AppWindow.Changed += OnAppWindowChanged;
         Closed += OnClosed;
 
-        AppHost.Host.Core.StateChanged += OnCoreStateForTray;
+        AppHost.Host.Core.StateChanged += (_, _) => Dispatch(UpdateTrayState);
         AppHost.Host.Core.StateChanged += OnCoreStateForRestore;
         AppHost.Host.Core.StateChanged += OnCoreStateForAutoQuit;
         AppHost.Host.ProxiesReloaded += OnProxiesReloadedForRestore;
-        ViewModels.AppSignals.SwitchesChanged += OnSwitchesChangedForTray;
+        ViewModels.AppSignals.SwitchesChanged += (_, _) => Dispatch(UpdateTrayState);
 
         _ = Hotkeys.LoadAsync();
         _ = WarmupMiniWindowAsync();
@@ -129,32 +128,10 @@ public sealed partial class MainWindow : Window
     // ---- 顶栏「可更新」胶囊 ----
 
     /// <summary>订阅更新状态广播，并按需显示顶栏胶囊。</summary>
-    private void OnCoreStateForTray(object? sender, ClashM.Core.Services.CoreStateChanged e)
-    {
-        Dispatch(UpdateTrayState);
-
-        // 内核状态变化往往伴随系统代理被改写（停内核时关、起来后恢复）。
-        // 关与恢复之间有个真空窗口，若图标恰好在这个窗口刷新就会停在「无代理」上，
-        // 而恢复动作本身不发信号，图标再也不会被纠正。
-        // 这里在状态变更后补一次延迟刷新，把窗口关闭后的真实状态补上。
-        if (e.State is ClashM.Core.Services.CoreState.Running)
-        {
-            DispatcherQueue.TryEnqueue(async () =>
-            {
-                await Task.Delay(1500).ConfigureAwait(true);
-                UpdateTrayState();
-            });
-        }
-    }
-
-    private void OnSwitchesChangedForTray(object? sender, EventArgs e) => Dispatch(UpdateTrayState);
-
-    private void OnAppUpdateAvailableChanged(object? sender, ClashM.App.ViewModels.AppUpdateNotice? notice)
-        => DispatcherQueue.TryEnqueue(() => ApplyUpdateNotice(notice));
-
     private void HookUpdatePill()
     {
-        ViewModels.AppSignals.AppUpdateAvailableChanged += OnAppUpdateAvailableChanged;
+        ViewModels.AppSignals.AppUpdateAvailableChanged += (_, notice) =>
+            DispatcherQueue.TryEnqueue(() => ApplyUpdateNotice(notice));
 
         // 首次打开窗口时补一次当前状态（检查可能早于本窗口创建完成）。
         ApplyUpdateNotice(ViewModels.AppSignals.AppUpdateAvailable);
@@ -178,27 +155,7 @@ public sealed partial class MainWindow : Window
             $"v{info.LatestVersion} 已发布，点击顶栏胶囊即可更新。");
     }
 
-    private static readonly SolidColorBrush ReadyPillBrush =
-        new(Windows.UI.Color.FromArgb(0xFF, 0x10, 0x7C, 0x10));
-
-    private static readonly SolidColorBrush ReadyPillForeground =
-        new(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
-
-    private void SetPillAccentTheme()
-    {
-        UpdatePillSurface.ClearValue(Panel.BackgroundProperty);
-        UpdatePillDot.ClearValue(Microsoft.UI.Xaml.Shapes.Shape.FillProperty);
-        UpdatePillText.ClearValue(TextBlock.ForegroundProperty);
-    }
-
-    private void SetPillReadyTheme()
-    {
-        UpdatePillSurface.Background = ReadyPillBrush;
-        UpdatePillDot.Fill = ReadyPillForeground;
-        UpdatePillText.Foreground = ReadyPillForeground;
-    }
-
-    /// <summary>后台静默下载开始：胶囊切换为进度态，不弹打断式通知。</summary>
+    /// <summary>自动安装开始前的提示。用户可以借此知道程序为什么突然重启。</summary>
     public void NotifyAutoUpdateStarting(AppUpdateInfo info)
     {
         if (string.IsNullOrEmpty(info.LatestVersion)) return;
@@ -206,27 +163,16 @@ public sealed partial class MainWindow : Window
         _updateInFlight = true;
         try
         {
-            SetPillAccentTheme();
-            UpdatePillText.Text = "下载 0%";
+            UpdatePillText.Text = $"正在更新到 v{info.LatestVersion}";
             UpdatePill.Visibility = Visibility.Visible;
         }
         catch
         {
         }
-    }
 
-    /// <summary>后台静默下载完成并校验通过，提示用户随时重启完成更新。</summary>
-    public void NotifyUpdateReadyToInstall(AppUpdateInfo info, bool notify)
-    {
-        _updateInFlight = false;
-        if (string.IsNullOrEmpty(info.LatestVersion)) return;
-
-        ApplyUpdateNotice(ViewModels.AppSignals.AppUpdateAvailable);
-
-        if (!notify) return;
         NotifyTray(
-            "ClashM 更新已就绪",
-            $"v{info.LatestVersion} 已下载完成，点击顶栏胶囊或迷你面板即可重启更新。");
+            "ClashM 正在更新",
+            $"正在安装 v{info.LatestVersion}，完成后会自动重启。");
     }
 
     /// <summary>
@@ -290,25 +236,8 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            if (notice.IsReadyToInstall)
-            {
-                SetPillReadyTheme();
-                UpdatePillText.Text = $"v{notice.Version} 重启更新";
-                ToolTipService.SetToolTip(UpdatePill, "新版本已下载就绪，点击重启完成更新");
-            }
-            else if (notice.DownloadProgress is { } p)
-            {
-                SetPillAccentTheme();
-                UpdatePillText.Text = $"下载 {p * 100:0}%";
-                ToolTipService.SetToolTip(UpdatePill, $"正在后台下载 v{notice.Version}");
-            }
-            else if (!_updateInFlight)
-            {
-                SetPillAccentTheme();
-                UpdatePillText.Text = $"v{notice.Version} 可更新";
-                ToolTipService.SetToolTip(UpdatePill, "发现新版本，点击查看更新说明或立即更新");
-            }
-
+            // 下载进行中不要覆盖进度文案（此时广播可能因为复查再次触发）。
+            if (!_updateInFlight) UpdatePillText.Text = $"v{notice.Version} 可更新";
             UpdatePill.Visibility = Visibility.Visible;
         }
         catch (Exception ex)
@@ -322,29 +251,21 @@ public sealed partial class MainWindow : Window
 
     private async void UpdatePill_Click(object sender, RoutedEventArgs e)
     {
-        await ShowUpdateDialogAsync();
-    }
-
-    public async Task ShowUpdateDialogAsync()
-    {
         var notice = ViewModels.AppSignals.AppUpdateAvailable;
         if (notice is null) return;
-        if (_updateInFlight && !notice.IsReadyToInstall) return;
 
         try
         {
-            var ready = notice.IsReadyToInstall;
+            // 有更新说明就展示更新说明（截断，避免超长 release notes 撑爆对话框）。
             var notes = SummarizeNotes(notice.Notes);
-            var content = $"当前版本 v{ClashM.Core.Services.AppUpdateService.GetCurrentVersion()} → "
-                          + $"最新版本 v{notice.Version}\n\n"
+            var content = $"当前版本 v{ClashM.Core.Services.AppUpdateService.GetCurrentVersion()}，"
+                          + $"最新版本 v{notice.Version}。\n\n"
                           + (notes is null ? "" : notes + "\n\n")
-                          + (ready
-                              ? "安装包已在后台下载并校验完成，点击「立即重启更新」即可完成升级，期间代理会短暂中断。"
-                              : "更新会下载安装包并重启 ClashM，期间代理会短暂中断。是否现在更新？");
+                          + "更新会下载安装包并重启 ClashM，期间代理会短暂中断。是否现在更新？";
 
             var dialog = new ContentDialog
             {
-                Title = ready ? "更新已就绪" : "发现新版本",
+                Title = "发现新版本",
                 Content = new ScrollViewer
                 {
                     MaxHeight = 360,
@@ -354,8 +275,8 @@ public sealed partial class MainWindow : Window
                         TextWrapping = TextWrapping.Wrap,
                     },
                 },
-                PrimaryButtonText = ready ? "立即重启更新" : "立即更新",
-                SecondaryButtonText = ready ? null : "跳过此版本",
+                PrimaryButtonText = "立即更新",
+                SecondaryButtonText = "跳过此版本",
                 CloseButtonText = "稍后",
                 DefaultButton = ContentDialogButton.Primary,
                 XamlRoot = Content.XamlRoot,
@@ -363,22 +284,16 @@ public sealed partial class MainWindow : Window
 
             var result = await Pages.DialogGuard.ShowAsync(dialog);
 
-            if (result == ContentDialogResult.Secondary && !ready)
+            if (result == ContentDialogResult.Secondary)
             {
                 await (global::ClashM.App.App.Updates?.SkipVersionAsync(notice.Version)
                        ?? Task.CompletedTask);
+                // 收起胶囊：用户已明确表示不要再提示这个版本。
                 ViewModels.AppSignals.RaiseAppUpdateNotice(null);
                 return;
             }
 
             if (result != ContentDialogResult.Primary) return;
-
-            if (ready)
-            {
-                UpdatePillText.Text = "正在重启…";
-                ExitForUpdate();
-                return;
-            }
 
             await RunAppUpdateAsync();
         }
@@ -499,12 +414,14 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            DispatcherQueue.TryEnqueue(() =>
             {
                 try
                 {
-                    if (_miniWindowReleased) return;
+                    // 静默启动（只驻留托盘、不打开主窗口）或主窗口已收进托盘时不预热：
+                    // 那会让整个迷你面板的可视化树与交换链常驻内存，而用户可能几小时都不点托盘。
+                    if (_silentStartup || _miniWindowReleased) return;
                     EnsureMiniWindow();
                 }
                 catch (Exception ex)
@@ -930,7 +847,6 @@ public sealed partial class MainWindow : Window
         }
         catch
         {
-            _tray?.Dispose();
             _tray = null;
         }
     }
@@ -1051,30 +967,6 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private bool _minimizedPaused;
-
-    private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
-    {
-        if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
-
-        var minimized = presenter.State == OverlappedPresenterState.Minimized;
-        if (minimized == _minimizedPaused) return;
-        _minimizedPaused = minimized;
-
-        if (minimized)
-        {
-            ViewModels.AppSignals.RaiseMainWindowVisibility(false);
-            WorkingSetTrimmer.EndActivity(ActivitySources.MainWindow);
-            ReleasePageContent();
-        }
-        else
-        {
-            WorkingSetTrimmer.BeginActivity(ActivitySources.MainWindow);
-            EnsureInitialPageLoaded();
-            ViewModels.AppSignals.RaiseMainWindowVisibility(true);
-        }
-    }
-
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (_forceExit) return;
@@ -1092,23 +984,6 @@ public sealed partial class MainWindow : Window
 
     private void OnClosed(object sender, WindowEventArgs args)
     {
-        AppWindow.Changed -= OnAppWindowChanged;
-        AppWindow.Closing -= OnAppWindowClosing;
-        Closed -= OnClosed;
-        _sizeSaveTimer?.Stop();
-        // 退出路径会先 AppHost.Shutdown() 再 Close(),此时 AppHost.Host 会抛异常,
-        // 必须判断可用性,否则退订与资源释放全部被跳过。
-        if (AppHost.IsReady)
-        {
-            var core = AppHost.Host.Core;
-            core.StateChanged -= OnCoreStateForTray;
-            core.StateChanged -= OnCoreStateForRestore;
-            core.StateChanged -= OnCoreStateForAutoQuit;
-            AppHost.Host.ProxiesReloaded -= OnProxiesReloadedForRestore;
-        }
-        ViewModels.AppSignals.SwitchesChanged -= OnSwitchesChangedForTray;
-        ViewModels.AppSignals.AppUpdateAvailableChanged -= OnAppUpdateAvailableChanged;
-        ModeSelector.Dispose();
         Hotkeys.Dispose();
         _tray?.Dispose();
         _tray = null;
@@ -1121,20 +996,30 @@ public sealed partial class MainWindow : Window
         AppWindow.Hide();
         ViewModels.AppSignals.RaiseMainWindowVisibility(false);
 
-        // 释放主界面页面的可视化树,再把能交还的内存交还系统。
-        WorkingSetTrimmer.EndActivity(ActivitySources.MainWindow);
-        ReleasePageContent();
-
-        // 主窗口隐藏时仍释放页面树并压缩托管堆:那批页面对象确实用不上了。
+        // 释放主界面页面的可视化树，然后把工作集交还系统。
         //
-        // 但不再强制 EmptyWorkingSet:托盘入口(迷你面板)与主窗口共用同一批
-        // 原生页(交换链、着色器缓存、字形纹理),清工作集会把迷你面板的热页
-        // 一起剥走,下次点托盘唤起就得重新缺页。WorkingSetTrimmer 在托盘入口
-        // 存活期间会跳过回收,这里走一次 CompactAndTrim 只做 GC 压缩,
-        // 清出的托管页照样交还系统。
-        _ = Task.Run(async () =>
+        // 这里必须调 EmptyWorkingSet：ReleasePageContent 后面的 GC.Collect
+        // 只回收托管对象，而常驻内存的大头是 WinUI/D3D 的原生页
+        // （交换链、着色器缓存、字形纹理），GC 完全碰不到它们。
+        // 不主动剥出去，任务管理器里那几十上百兆会一直挂着。
+        WorkingSetTrimmer.EndActivity(ActivitySources.MainWindow);
+        WorkingSetTrimmer.SetPreferLowMemory(true);
+        ReleasePageContent();
+        ReleaseMiniWindow();
+
+        // 立即回收，不排队也不看内存压力。
+        //
+        // 主窗口隐藏意味着用户已经把它收进托盘、较长一段时间不会再看，
+        // 那批原生页确实用不上了。这一点与迷你面板不同——面板收起往往
+        // 只是临时瞄一眼，几秒后又要打开，立刻交还反而让下次展开重新缺页。
+        //
+        // 稍等一拍再修剪：Hide() 之后 XAML 还要跑完收起动画、释放交换链，
+        // 立刻清工作集会和那批释放操作抢同一批页。
+        // 页面树已置空，压缩托管堆不会造成可见停顿，
+        // 还能把 ReleasePageContent 掉下的页面一起还回去。
+        _ = DispatcherQueue.TryEnqueue(async () =>
         {
-            await Task.Delay(1200).ConfigureAwait(false);
+            await Task.Delay(1200).ConfigureAwait(true);
             WorkingSetTrimmer.CompactAndTrim("主窗口隐藏");
         });
     }
@@ -1180,6 +1065,7 @@ public sealed partial class MainWindow : Window
         }
 
         _miniWindow.ToggleVisible(monitor);
+        UpdateTrayState();
     }
 
     public void ShowMiniPanel()
@@ -1194,11 +1080,13 @@ public sealed partial class MainWindow : Window
             {
                 if (_miniWindow is null) return;
                 _miniWindow.Show(monitor);
+                UpdateTrayState();
             });
             return;
         }
 
         _miniWindow.Show(monitor);
+        UpdateTrayState();
     }
 
     /// <summary>
@@ -1222,8 +1110,6 @@ public sealed partial class MainWindow : Window
         if (_miniWindow is not null || _miniWindowReleased) return;
         var mini = new MiniWindow();
         _miniWindow = mini;
-        // 迷你面板就是托盘入口:它活着期间不清工作集,否则每次点托盘都要重新缺页。
-        WorkingSetTrimmer.SetKeepWarm(true);
         // 窗口可能在主题切换之后才创建（预热、托盘点击），继承当前主题。
         var theme = global::ClashM.App.App.CurrentTheme;
         if (!string.Equals(theme, "default", StringComparison.OrdinalIgnoreCase))
@@ -1232,24 +1118,29 @@ public sealed partial class MainWindow : Window
         }
         // 首个迷你窗口预热完成后再后台创建下一个：MiniWindow 的构造会解析整份 XAML，
         // 如果在界面线程上同步回绕创建，用户点一次托盘图标就会卡一下。
-        mini.VisibilitySettled += (_, _) =>
+        mini.Dismissed += (_, _) =>
         {
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UpdateTrayState);
+            _miniWindow = null;
+            UpdateTrayState();
+            DispatcherQueue.TryEnqueue(WarmupNextMiniWindow);
         };
 
         // 只创建还不够：第一次展开仍要建交换链、编译着色器、光栅化字形，
         // 工作集被回收过之后这些都要从页文件读回来。
-        // 在屏幕外先渲染一帧，把首帧代价提前付掉。预热排在预加载之后，
-        // 这样那一帧渲染的是已有内容的树，节点名的字形缓存也一并建好。
+        // 在屏幕外先渲染一帧，把首帧代价提前付掉。
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (_miniWindow is null || _forceExit) return;
-            try { _ = mini.WarmUpAfterPreloadAsync(); } catch { }
+            try { mini.WarmUp(); } catch { }
         });
     }
 
     private bool _warmingMiniWindow;
     private bool _miniWindowReleased;
+    private bool _silentStartup;
+
+    /// <summary>标记本次启动为静默启动（只驻留托盘、不打开主窗口）。</summary>
+    public void MarkSilentStartup() => _silentStartup = true;
 
     /// <summary>在后台构建下一个迷你窗口，保证隐藏后再次呼出时不再付出构造开销。</summary>
     private void WarmupNextMiniWindow()
@@ -1286,18 +1177,13 @@ public sealed partial class MainWindow : Window
 
     public void ShowAndActivate()
     {
+        _miniWindowReleased = false;
         EnsureInitialPageLoaded();
 
         // 窗口要开始渲染了，登记活动来源，
         // 否则空闲看门狗可能在用户刚点开的瞬间清工作集，造成首帧卡顿。
+        WorkingSetTrimmer.SetPreferLowMemory(false);
         WorkingSetTrimmer.BeginActivity(ActivitySources.MainWindow);
-
-        // 从系统最小化恢复时要显式 Restore,否则 Show() 可能仍停在最小化态。
-        if (AppWindow.Presenter is OverlappedPresenter presenter
-            && presenter.State == OverlappedPresenterState.Minimized)
-        {
-            presenter.Restore();
-        }
 
         AppWindow.Show();
         ViewModels.AppSignals.RaiseMainWindowVisibility(true);
@@ -1333,10 +1219,11 @@ public sealed partial class MainWindow : Window
 
             NavFrame.Content = null;
 
-            // 隐藏期间进程图标缓存没有保留价值：图标是解码后的原生位图，
+            // 隐藏期间这两个静态缓存没有保留价值：国旗 SVG 与进程图标都是解码后的原生位图，
             // 收进托盘后长期不用，却会把私有内存基准一直抬着。
-            // 国旗 SVG 缓存不在这里清：迷你面板的 ProxyNameView 与主窗口共用它，
-            // 清掉会让下次呼出迷你面板时在动画期间逐个重新解码。
+            Converters.SvgImageSourceConverter.ClearCache();
+            ViewModels.ProcessIconProvider.ClearCache();
+
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
         }
         catch (Exception ex)
@@ -1345,11 +1232,35 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// 主窗口收进托盘时销毁常驻的迷你窗口。
+    ///
+    /// 迷你窗口平时保持「已预热但隐藏」的状态，好处是呼出时不付出构造开销；
+    /// 代价是一整个 XAML 可视化树 + 交换链 + 字形缓存常驻内存。
+    /// 主窗口隐藏意味着用户已经离开界面，这时继续留着纯属浪费；
+    /// 之后点托盘图标会经 <see cref="EnsureMiniWindow"/> 重建，重新付出构造与预热。
+    /// 重建期间 <see cref="_miniWindowReleased"/> 拦住「预热下一个」的自动重建，
+    /// 否则关口时窗口又会立刻被建回来。
+    /// </summary>
+    private void ReleaseMiniWindow()
+    {
+        if (_miniWindow is null) return;
+        _miniWindowReleased = true;
+        try
+        {
+            _miniWindow.ForceClose();
+        }
+        catch (Exception ex)
+        {
+            global::ClashM.App.App.WriteLog($"释放迷你窗口失败：{ex}");
+        }
+        _miniWindow = null;
+    }
+
     private void ExitFromTray()
     {
         _forceExit = true;
         _miniWindowReleased = true;
-        WorkingSetTrimmer.SetKeepWarm(false);
         _miniWindow?.ForceClose();
         _miniWindow = null;
         _tray?.Dispose();
@@ -1367,7 +1278,6 @@ public sealed partial class MainWindow : Window
         {
         }
 
-        global::ClashM.App.App.DisposeServices();
         AppHost.Shutdown();
         Close();
     }
@@ -1417,7 +1327,6 @@ public sealed partial class MainWindow : Window
         {
         }
 
-        global::ClashM.App.App.DisposeServices();
         AppHost.Shutdown();
         Close();
     }
