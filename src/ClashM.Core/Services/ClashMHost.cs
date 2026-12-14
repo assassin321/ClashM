@@ -95,18 +95,15 @@ public sealed class ClashMHost : IDisposable
     }
 
     /// <summary>判断某订阅是否已到自动刷新时间（开关 + 间隔 + UpdatedAt 三重判断）。</summary>
-    private async Task<bool> IsRefreshDueAsync(string profileId)
+    private async Task<bool> IsRefreshDueAsync(ProfileItem item)
     {
-        var enabled = await Settings.GetBoolAsync($"profile.autoUpdate.{profileId}", true).ConfigureAwait(false);
+        var enabled = await Settings.GetBoolAsync($"profile.autoUpdate.{item.Id}", true).ConfigureAwait(false);
         if (!enabled) return false;
 
-        var interval = await Settings.GetIntAsync($"profile.refreshInterval.{profileId}", 1440).ConfigureAwait(false);
+        var interval = await Settings.GetIntAsync($"profile.refreshInterval.{item.Id}", 1440).ConfigureAwait(false);
         if (interval <= 0) return false;
 
-        var items = await Profiles.ListAsync().ConfigureAwait(false);
-        var item = items.FirstOrDefault(i => i.Id == profileId);
-        if (item is null || !DateTimeOffset.TryParse(item.UpdatedAt, out var last)) return false;
-
+        if (!DateTimeOffset.TryParse(item.UpdatedAt, out var last)) return false;
         return (DateTimeOffset.Now - last).TotalMinutes >= interval;
     }
     
@@ -122,8 +119,7 @@ public sealed class ClashMHost : IDisposable
 
                 foreach (var item in items.Where(i => i.Kind == "url"))
                 {
-                    if (!await IsRefreshDueAsync(item.Id).ConfigureAwait(false)) continue;
-
+                    if (!await IsRefreshDueAsync(item).ConfigureAwait(false)) continue;
                     if (await Profiles.RefreshAsync(item.Id).ConfigureAwait(false) && item.Id == activeId)
                         activeRefreshed = true;
                 }

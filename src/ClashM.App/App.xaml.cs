@@ -542,7 +542,7 @@ public partial class App : Application
             {
                 var active = await host.Profiles.GetActiveAsync().ConfigureAwait(false);
 
-                if (active is { Kind: "url" } && await host.IsRefreshDueAsync(active.Id).ConfigureAwait(false))
+                if (active is { Kind: "url" } && await host.IsRefreshDueAsync(active).ConfigureAwait(false))
                 {
                     _ = Task.Run(async () =>
                     {
@@ -559,7 +559,7 @@ public partial class App : Application
                         var others = items.Where(i => i.Kind == "url" && i.Id != active?.Id).ToList();
                         for (var i = 0; i < others.Count; i++)
                         {
-                            if (await host.IsRefreshDueAsync(others[i].Id).ConfigureAwait(false))
+                            if (await host.IsRefreshDueAsync(others[i]).ConfigureAwait(false))
                                 await host.Profiles.RefreshAsync(others[i].Id).ConfigureAwait(false);
                             await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
                         }
