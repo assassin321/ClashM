@@ -542,13 +542,23 @@ public partial class App : Application
             {
                 var active = await host.Profiles.GetActiveAsync().ConfigureAwait(false);
 
-                if (active is { Kind: "url" } && await host.IsRefreshDueAsync(active.Id).ConfigureAwait(false))
+                if (active is { Kind: "url" })
                 {
-                    _ = Task.Run(async () =>
+                    var activeEnabled = await host.Settings.GetBoolAsync($"profile.autoUpdate.{active.Id}", true).ConfigureAwait(false);
+                    var activeInterval = await host.Settings.GetIntAsync($"profile.refreshInterval.{active.Id}", 1440).ConfigureAwait(false);
+                    var activeDue = activeEnabled
+                        && activeInterval > 0
+                        && DateTimeOffset.TryParse(active.UpdatedAt, out var activeLast)
+                        && (DateTimeOffset.Now - activeLast).TotalMinutes >= activeInterval;
+
+                    if (activeDue)
                     {
-                        if (await host.Profiles.RefreshAsync(active.Id).ConfigureAwait(false))
-                            await host.ApplyActiveProfileAsync().ConfigureAwait(false);
-                    });
+                        _ = Task.Run(async () =>
+                        {
+                            if (await host.Profiles.RefreshAsync(active.Id).ConfigureAwait(false))
+                                await host.ApplyActiveProfileAsync().ConfigureAwait(false);
+                        });
+                    }
                 }
 
                 _ = Task.Run(async () =>
@@ -559,15 +569,44 @@ public partial class App : Application
                         var others = items.Where(i => i.Kind == "url" && i.Id != active?.Id).ToList();
                         for (var i = 0; i < others.Count; i++)
                         {
-                            if (await host.IsRefreshDueAsync(others[i].Id).ConfigureAwait(false))
-                                await host.Profiles.RefreshAsync(others[i].Id).ConfigureAwait(false);
+                            var enabled = await host.Settings.GetBoolAsync($"profile.autoUpdate.{others[i].Id}", true).ConfigureAwait(false);
+                            if (!enabled)
+                            {
+                                await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                                continue;
+                            }
+
+                            var interval = await host.Settings.GetIntAsync($"profile.refreshInterval.{others[i].Id}", 1440).ConfigureAwait(false);
+                            if (interval <= 0)
+                            {
+                                await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                                continue;
+                            }
+
+                            if (!DateTimeOffset.TryParse(others[i].UpdatedAt, out var last))
+                            {
+                                await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                                continue;
+                            }
+
+                            if ((DateTimeOffset.Now - last).TotalMinutes < interval)
+                            {
+                                await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                                continue;
+                            }
+
+                            await host.Profiles.RefreshAsync(others[i].Id).ConfigureAwait(false);
                             await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
                         }
                     }
-                    catch { }
+                    catch
+                    {
+                    }
                 });
             }
-            catch { }
+            catch
+            {
+            }
 
             // 先应用当前订阅生成运行时配置，再启动内核。
             await host.ApplyActiveProfileAsync().ConfigureAwait(false);
