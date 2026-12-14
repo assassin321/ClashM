@@ -380,8 +380,8 @@ public sealed partial class ProfilesViewModel : ObservableObject
         if (row is null) return;
         try
         {
-            await _host.Settings.SetAsync($"profile.autoUpdate.{row.Id}", false);
-            await _host.Settings.SetAsync($"profile.refreshInterval.{row.Id}", 0);
+            await _host.Settings.SetAsync($"profile.autoUpdate.{row.Id}", "");
+            await _host.Settings.SetAsync($"profile.refreshInterval.{row.Id}", "");
             await _host.Profiles.DeleteAsync(row.Id);
             StatusText = $"已删除 {row.Name}";
             await LoadAsync();
