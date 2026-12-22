@@ -345,6 +345,7 @@ public sealed partial class MiniWindow : Window
     public void ForceClose()
     {
         _forceClose = true;
+        _wantVisible = false;
         _statsTimer.Stop();
         // 定时器不停的话，窗口销毁后它仍会触发，调用 Hide() 操作已关闭的窗口。
         _autoHideTimer?.Stop();
@@ -362,74 +363,6 @@ public sealed partial class MiniWindow : Window
     }
 
     public bool IsVisible => _wantVisible;
-
-    /// <summary>
-    /// 预热：在屏幕外把面板渲染一帧，让 D3D 管线、字形缓存、
-    /// 材质采样都提前建好。
-    ///
-    /// 工作集被回收后第一次展开会明显卡一下——那不是代码慢，
-    /// 而是几十兆原生页要重新从页文件读回来，加上首帧要建交换链、
-    /// 编译着色器、光栅化全部字形。在"用户还没点"的空闲时刻
-    /// 先付这笔代价，展开时就是热的。
-    ///
-    /// 摆到工作区外而不是 Hide：隐藏状态的窗口不提交帧，
-    /// XAML 也就不会真正生成渲染目标和字形缓存，预热等于没做。
-    /// </summary>
-    public void WarmUp()
-    {
-        if (_windowShown || _forceClose) return;
-
-        var restore = _targetRect;
-        try
-        {
-            var offscreen = _targetRect;
-            offscreen.X = -32000;
-            offscreen.Y = -32000;
-
-            // 记录当前前台窗口：预热会 Show 一个窗口，万一系统把它激活了，
-            // 用户正在打字的窗口就会失焦。这里事后还原。
-            var foreground = WindowChrome.GetForegroundWindow();
-
-            _appWindow.MoveAndResize(offscreen);
-            _appWindow.Show();
-
-            if (foreground != IntPtr.Zero && WindowChrome.GetForegroundWindow() == _hwnd)
-                WindowChrome.SetForegroundWindow(foreground);
-
-            Panel.UpdateLayout();
-
-            _ = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-            {
-                if (_windowShown || _forceClose) return;
-
-                _appWindow.Hide();
-                _appWindow.MoveAndResize(_targetRect);
-
-                // 预热也会让窗口真正渲染一帧，但它是「屏幕外的一次性渲染」，
-                // 不是用户打开的面板。必须把活动标记摘掉，
-                // 否则 IsUiActive 会永远为 true，主窗口隐藏时的工作集回收
-                // 会被 CompactAndTrim 里的判断整个跳过。
-                WorkingSetTrimmer.EndActivity(ActivitySources.MiniWindow);
-
-                global::ClashM.App.App.WriteLog("迷你面板预热完成");
-            });
-        }
-        catch (Exception ex)
-        {
-            // 异常时窗口可能还停在 -32000。那个坐标离哪块屏最近就归哪块屏，
-            // 之后再按窗口位置解析锚点就会永久锁定在错误的屏上。
-            // 这里立刻挪回安全位置，不让它污染后续定位。
-            try
-            {
-                _appWindow.Hide();
-                _appWindow.MoveAndResize(restore);
-            }
-            catch
-            {
-            }
-            global::ClashM.App.App.WriteLog($"迷你面板预热失败：{ex}");
-        }
-    }
 
     public void ToggleVisible() => ToggleVisible(DpiLayout.MonitorForAnchor(_appWindow));
 
@@ -606,7 +539,12 @@ public sealed partial class MiniWindow : Window
         // 交给 WorkingSetTrimmer 延迟排队，期间重新打开会自动取消。
         WorkingSetTrimmer.EndActivity(ActivitySources.MiniWindow);
         WorkingSetTrimmer.ScheduleTrim("迷你面板收起");
+
+        // 通知宿主：已隐藏，可以选择释放
+        Hidden?.Invoke(this, EventArgs.Empty);
     }
+
+    public event EventHandler? Hidden;
 
     private void OpenFullPanel()
     {

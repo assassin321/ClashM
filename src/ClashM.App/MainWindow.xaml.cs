@@ -122,7 +122,6 @@ public sealed partial class MainWindow : Window
         ViewModels.AppSignals.SwitchesChanged += (_, _) => Dispatch(UpdateTrayState);
 
         _ = Hotkeys.LoadAsync();
-        _ = WarmupMiniWindowAsync();
     }
 
     // ---- 顶栏「可更新」胶囊 ----
@@ -400,35 +399,6 @@ public sealed partial class MainWindow : Window
                 XamlRoot = Content.XamlRoot,
             };
             await Pages.DialogGuard.ShowAsync(dialog);
-        }
-        catch
-        {
-        }
-    }
-
-    /// <summary>
-    /// 启动后延迟预热迷你窗口：提前完成 XAML 解析与窗口创建，避免首次点击时才同步构造（约 40ms）
-    /// 与滑动动画叠加造成卡顿。预热只创建并保持隐藏，不显示。
-    /// </summary>
-    private async Task WarmupMiniWindowAsync()
-    {
-        try
-        {
-            await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                try
-                {
-                    // 静默启动（只驻留托盘、不打开主窗口）或主窗口已收进托盘时不预热：
-                    // 那会让整个迷你面板的可视化树与交换链常驻内存，而用户可能几小时都不点托盘。
-                    if (_silentStartup || _miniWindowReleased) return;
-                    EnsureMiniWindow();
-                }
-                catch (Exception ex)
-                {
-                    global::ClashM.App.App.WriteLog($"预热迷你窗口失败：{ex}");
-                }
-            });
         }
         catch
         {
@@ -831,7 +801,7 @@ public sealed partial class MainWindow : Window
             // 光标位置必须在托盘事件线程上立刻取。Dispatch 只是把动作排到 UI 线程，
             // 一旦 UI 线程正忙（排版、预热渲染），排队期间用户可能已经把鼠标移回另一块屏，
             // 等 OnTrayLeftClick 里再取光标就落到副屏上了——这是"点主屏托盘却弹在副屏"的根因。
-            _tray.LeftClicked += () => OnTrayLeftClick(Mini.DpiLayout.MonitorForCursor());
+            _tray.LeftClicked += () => Dispatch(ShowAndActivate);
             _tray.OpenRequested += () => Dispatch(ShowAndActivate);
             _tray.ToggleMiniRequested += () => OnTrayLeftClick(Mini.DpiLayout.MonitorForCursor());
             _tray.StartCoreRequested += () => Dispatch(async () => await AppHost.Host.Core.StartAsync());
@@ -1116,23 +1086,18 @@ public sealed partial class MainWindow : Window
         {
             try { mini.ApplyTheme(theme); } catch { }
         }
-        // 首个迷你窗口预热完成后再后台创建下一个：MiniWindow 的构造会解析整份 XAML，
-        // 如果在界面线程上同步回绕创建，用户点一次托盘图标就会卡一下。
+        // MiniWindow 的构造会解析整份 XAML。
         mini.Dismissed += (_, _) =>
         {
             _miniWindow = null;
             UpdateTrayState();
-            DispatcherQueue.TryEnqueue(WarmupNextMiniWindow);
         };
-
-        // 只创建还不够：第一次展开仍要建交换链、编译着色器、光栅化字形，
-        // 工作集被回收过之后这些都要从页文件读回来。
-        // 在屏幕外先渲染一帧，把首帧代价提前付掉。
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        mini.Hidden += (_, _) =>
         {
-            if (_miniWindow is null || _forceExit) return;
-            try { mini.WarmUp(); } catch { }
-        });
+            _miniWindow = null;
+            UpdateTrayState();
+            try { mini.ForceClose(); } catch { }
+        };
     }
 
     private bool _warmingMiniWindow;
@@ -1141,25 +1106,6 @@ public sealed partial class MainWindow : Window
 
     /// <summary>标记本次启动为静默启动（只驻留托盘、不打开主窗口）。</summary>
     public void MarkSilentStartup() => _silentStartup = true;
-
-    /// <summary>在后台构建下一个迷你窗口，保证隐藏后再次呼出时不再付出构造开销。</summary>
-    private void WarmupNextMiniWindow()
-    {
-        if (_miniWindowReleased || _miniWindow is not null || _warmingMiniWindow) return;
-        _warmingMiniWindow = true;
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-        {
-            _warmingMiniWindow = false;
-            try
-            {
-                if (_miniWindow is null && !_forceExit) CreateMiniWindow();
-            }
-            catch (Exception ex)
-            {
-                global::ClashM.App.App.WriteLog($"预热迷你窗口失败：{ex}");
-            }
-        });
-    }
 
     public void ApplyMiniPanelTheme(string theme) => _miniWindow?.ApplyTheme(theme);
 
